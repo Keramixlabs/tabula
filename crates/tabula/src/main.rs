@@ -2,10 +2,18 @@
 //!
 //! `cargo run -p tabula` opens the window. Every launch opens **Focus mode** (GLOSSARY): no
 //! sidebars, no menus, one fresh note surface and one status line — nothing else. The capture
-//! loop: typing by keys or IME edits the note with undo and redo, autosave persists it into
-//! the single SQLite store once typing stills (`Ctrl+S` forces a write; the session's end
-//! flushes whatever is left), and the **Palette** (`Ctrl+P`) fuzzy-searches every note's
-//! title, body and tags and opens the chosen one.
+//! loop: typing by keys or IME edits the note with undo and redo, autosave persists it into the
+//! single SQLite store once typing stills (`Ctrl+S` forces a write; the session's end flushes
+//! whatever is left), and the **Palette** (`Ctrl+P`) fuzzy-searches every note's title, body and
+//! tags and opens the chosen one.
+//!
+//! The note surface is **inline render** (GLOSSARY, ADR-0002): the source splits into
+//! top-level blocks with stable keys; every block renders formatted through rune-kit's
+//! memoized `Markdown` except the one holding the cursor, which shows its raw markdown source
+//! in an editor. Enter at a block's end starts a new block (an unclosed code fence or a table
+//! still taking pipe rows keeps breaking lines instead); the arrows cross block boundaries at
+//! the note's edges; clicking a rendered block puts the cursor in it, at the end of the source
+//! line nearest the click.
 //!
 //! Tests drive this same app headlessly through Rune's in-test `Runtime`, no display needed
 //! (spec, "Testing Decisions"): assertions read what is on screen and what is in the store,
@@ -21,8 +29,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::tok;
-use rune::{AppSpec, Color, Cx, El, KeyEvent, Key, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
-use tabula_core::{NoteId, SearchHit, Store, derive_title};
+use rune::{AppSpec, Color, Cx, Drag, El, KeyEvent, Key, Phase, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
+use rune_kit::markdown::{Markdown, MarkdownStyle};
+use tabula_core::{Block, NoteId, SearchHit, Store, derive_title, ends_in_open_fence, merge_blocks, split_blocks};
 
 /// Focus mode's one strip of permanent chrome: the status line (GLOSSARY). The note's title
 /// and the save-state dot sit at its left end, the word count and the `?` hint at its right,
@@ -45,6 +54,10 @@ const AUTOSAVE_DEBOUNCE: f64 = 0.5;
 /// How many hits the Palette lists at once.
 const PALETTE_LIMIT: usize = 8;
 
+/// The blank line every block keeps after it when Enter starts a new one: the separator inline
+/// render's blocks are written with (canonically one, whatever blank run the note had).
+const BLOCK_SEPARATOR: &str = "\n\n";
+
 /// The note surface's prose. Deliberate typography is its own ticket; this is the working set.
 fn note_style() -> TextStyle {
     TextStyle::new(15.0, 400.0).lh(24.0)
@@ -55,11 +68,15 @@ fn status_style() -> TextStyle {
     TextStyle::new(12.0, 400.0)
 }
 
-/// Focus mode's state: the note being written, the store it autosaves into, and the Palette
-/// when it is open. Nothing else is ever on screen.
+/// Focus mode's state: the note's blocks, the one holding the cursor, the store it autosaves
+/// into, and the Palette while it is open. Nothing else is ever on screen.
 struct State {
-    /// The open note's raw source, edited whole-note for now — ADR-0002's permitted internal
-    /// dev milestone; the inline-render tickets split it into per-block editing.
+    /// The note's top-level blocks (ADR-0002): every one renders formatted except
+    /// [`State::focused`], which shows its raw source in [`State::edit`].
+    blocks: Vec<Block>,
+    /// The block holding the cursor: the one block whose raw source is on screen.
+    focused: usize,
+    /// The focused block's editor, bound to that block's raw source.
     edit: TextEdit,
     store: Store,
     /// The open note's row id, `None` until the first save gives the note one.
@@ -83,24 +100,122 @@ struct Palette {
 }
 
 impl State {
-    /// One session's state over the store at `path`: a fresh blank note, caret in it, ready to
-    /// type (spec: "every launch opens a blank note").
+    /// One session's state over the store at `path`: a fresh blank note — one empty block with
+    /// the cursor in it, ready to type (spec: "every launch opens a blank note").
     fn open(path: &Path) -> State {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).expect("the store's directory is created");
         }
-        let mut edit = TextEdit::new("");
-        // Focus mode: the caret sits in the note at launch, so typing needs no click first.
+        let store = Store::open(path).expect("the note store opens");
+        State::over(store, "")
+    }
+
+    /// State over a store holding the note whose source is `source`: the source splits into
+    /// blocks (ADR-0002) and the cursor lands at the start of the first.
+    fn over(store: Store, source: &str) -> State {
+        let mut blocks = split_blocks(source);
+        if blocks.is_empty() {
+            blocks.push(Block { content: String::new(), tail: String::new() });
+        }
+        let mut edit = TextEdit::new(blocks[0].content.clone());
+        edit.set_caret(0);
         edit.focused = true;
         State {
+            blocks,
+            focused: 0,
             edit,
-            store: Store::open(path).expect("the note store opens"),
+            store,
             note_id: None,
             dirty: false,
             dirty_since: None,
             palette: None,
             overlay: false,
         }
+    }
+
+    /// The note's whole raw source: every block's content with its separator after it, byte for
+    /// byte — what autosave writes and what the store keeps.
+    fn source(&self) -> String {
+        merge_blocks(&self.blocks)
+    }
+
+    /// The focused block's editor text is its raw source: called after every edit the editor
+    /// takes, so the block the cursor leaves behind is always current.
+    fn sync_focused(&mut self) {
+        self.blocks[self.focused].content = self.edit.text.clone();
+    }
+
+    /// Puts the cursor in block `i`, its caret at byte `caret`: the block it leaves renders
+    /// formatted again, block `i` mounts the raw-source editor.
+    fn focus_block(&mut self, i: usize, caret: usize) {
+        self.sync_focused();
+        self.focused = i;
+        let mut edit = TextEdit::new(self.blocks[i].content.clone());
+        edit.focused = true;
+        edit.set_caret(caret);
+        self.edit = edit;
+    }
+
+    /// Loads a note's source into the surface: the source splits into blocks, the cursor lands
+    /// at the start of the first.
+    fn load_source(&mut self, source: &str) {
+        let mut blocks = split_blocks(source);
+        if blocks.is_empty() {
+            blocks.push(Block { content: String::new(), tail: String::new() });
+        }
+        self.blocks = blocks;
+        self.focused = 0;
+        let mut edit = TextEdit::new(self.blocks[0].content.clone());
+        edit.focused = true;
+        edit.set_caret(0);
+        self.edit = edit;
+    }
+
+    /// Whether Enter at the focused block's end keeps breaking lines inside it: an unclosed
+    /// code fence is still taking code, and a table keeps taking rows while every non-blank
+    /// line of it is a pipe row the caret sits at the end of. Anything else ends the block.
+    fn focused_block_takes_lines(&self) -> bool {
+        let content = self.edit.text.as_str();
+        if ends_in_open_fence(content) {
+            return true;
+        }
+        let mut rows = 0;
+        for line in content.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if !line.trim_start().starts_with('|') {
+                return false;
+            }
+            rows += 1;
+        }
+        // The caret has to sit at the end of a row: after the Enter that broke one, the source
+        // ends in a newline and the caret is on the blank line that lets the table go.
+        rows > 0 && !content.ends_with('\n')
+    }
+
+    /// Enter in the focused block: mid-block it breaks the block's own line; at a block's end
+    /// it starts a new one, unless the block is still taking lines (a fence, a table in
+    /// progress).
+    fn enter(&mut self) {
+        let at_end = self.edit.anchor == self.edit.focus && self.edit.focus == self.edit.text.len();
+        if !at_end || self.focused_block_takes_lines() {
+            self.edit.insert("\n");
+            self.sync_focused();
+            self.dirty = true;
+            return;
+        }
+        // A new block: the one it leaves keeps a blank line after it, the new one takes the
+        // separator that used to follow and the cursor.
+        self.sync_focused();
+        let tail = std::mem::replace(&mut self.blocks[self.focused].tail, BLOCK_SEPARATOR.to_owned());
+        self.blocks
+            .insert(self.focused + 1, Block { content: String::new(), tail });
+        self.focused += 1;
+        let mut edit = TextEdit::new(String::new());
+        edit.focused = true;
+        self.edit = edit;
+        self.dirty = true;
     }
 
     /// Writes the buffer to the store if it holds anything new: the note's first save gives it
@@ -110,8 +225,9 @@ impl State {
         if !self.dirty {
             return;
         }
+        self.sync_focused();
         let now = unix_now();
-        let source = self.edit.text.clone();
+        let source = self.source();
         let result = match self.note_id {
             None => self.store.save_note(&source, now).map(|id| self.note_id = Some(id)),
             Some(id) => self.store.update_note(id, &source, now),
@@ -158,8 +274,8 @@ impl State {
         p.selected = 0;
     }
 
-    /// Opens the hit the keyboard chose (Enter) and closes the Palette. The note renders whole
-    /// from the store, raw source and all.
+    /// Opens the hit the keyboard chose (Enter) and closes the Palette. The note loads split
+    /// into blocks: the first holds the cursor as raw source, the rest render formatted.
     fn open_selected(&mut self) {
         let id = {
             let Some(p) = &self.palette else { return };
@@ -167,7 +283,7 @@ impl State {
             hit.id
         };
         let source = self.store.note_source(id).expect("the chosen note reads back");
-        self.edit.replace_text(&source);
+        self.load_source(&source);
         self.note_id = Some(id);
         self.dirty = false;
         self.dirty_since = None;
@@ -231,34 +347,53 @@ fn store_path() -> PathBuf {
     }
 }
 
-/// Focus mode's whole view: the note surface, the status-line strip, and — while it is open —
-/// the Palette pinned over them.
+/// Focus mode's whole view: the note's blocks (the focused one's raw-source editor among
+/// rendered ones), the status-line strip, and — while they are open — the Palette or the
+/// keymap overlay pinned over them.
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let t = tok::theme(true);
+    let source = s.source();
 
-    let field = text_input(&s.edit, note_style())
-        .key("note-edit")
-        .label("Note")
+    let blocks = col()
+        .key("blocks")
         .w_full()
-        .caret(t.text, t.indicator)
-        .on_edit(|s: &mut State| &mut s.edit)
-        // Plain Return breaks a paragraph; a field without `on_submit` would hand it to the
-        // window's default button instead.
-        .on_submit(|s: &mut State, _| {
-            s.edit.insert("\n");
-            s.dirty = true;
-        })
-        // Every edit — typing, IME, undo, redo — leaves the buffer ahead of the store.
-        .on_input_change(|s: &mut State, _| s.dirty = true)
-        // `?` is the keymap's one plain key (spec, "Keymap"): it opens the keymap overlay
-        // instead of typing, so the note never receives it.
-        .on_input_key(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| match &ev.key {
-            Key::Text(t) if t.as_str() == "?" => {
-                s.open_overlay();
-                true
+        .px(24.0)
+        .py(20.0)
+        .gap(8.0)
+        .children(s.blocks.iter().enumerate().map(|(i, b)| {
+            // Stable block keys: appending adds `block-N` after the rest, and earlier blocks
+            // keep their keys and their memoized renders (the ticket's remount rule).
+            let mut block = col().key(format!("block-{i}")).w_full();
+            if i == s.focused {
+                block = block.child(block_editor(s, &t));
+            } else {
+                block = block
+                    // Clicking a rendered block puts the cursor in it (the ticket): the press
+                    // lands at the source line nearest the click's height.
+                    .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| {
+                        if d.phase != Phase::Down {
+                            return;
+                        }
+                        let content = &s.blocks[i].content;
+                        let lines = content.lines().count().max(1);
+                        let line = (((d.y / d.h.max(1.0)) * lines as f32).floor() as usize).min(lines - 1);
+                        let mut caret = content.len();
+                        let mut at = 0;
+                        for (k, l) in content.lines().enumerate() {
+                            if k == line {
+                                caret = at + l.len();
+                                break;
+                            }
+                            at += l.len() + 1;
+                        }
+                        s.focus_block(i, caret);
+                    })
+                    // Every rendered block is its own memoized `Markdown` view (ADR-0002):
+                    // unchanged blocks re-render from the parse cache and never remount.
+                    .child(Markdown::new(&b.content).render(&MarkdownStyle::neutral(true)));
             }
-            _ => false,
-        });
+            block
+        }));
 
     let note = col()
         .key("note")
@@ -267,9 +402,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .min_h(0.0)
         .fill(t.bg)
         .scroll(ScrollSpec { stick_bottom: false })
-        .child(col().w_full().px(24.0).py(20.0).child(field));
+        .child(blocks);
 
-    let status = status_line(s, &t);
+    let status = status_line(s, &t, &source);
 
     let mut focus = col()
         .key("focus-mode")
@@ -287,13 +422,66 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     focus
 }
 
+/// The block holding the cursor: its raw markdown source in an editor. Enter at its end starts
+/// a new block (or breaks a line inside a fence or a table in progress); Up and Down cross
+/// into the neighboring blocks at the note's edges; `?` opens the keymap overlay instead of
+/// typing.
+fn block_editor(s: &State, t: &tok::Theme) -> El {
+    text_input(&s.edit, note_style())
+        .key("note-edit")
+        .label("Note")
+        .w_full()
+        .caret(t.text, t.indicator)
+        .on_edit(|s: &mut State| &mut s.edit)
+        // Enter at a block's end starts a new block (the ticket); mid-block it breaks the
+        // block's own line. A field without `on_submit` would hand Return to the window's
+        // default button instead.
+        .on_submit(|s: &mut State, _| s.enter())
+        // Every edit — typing, IME, undo, redo — leaves the buffer ahead of the store, and the
+        // focused block's content is the editor's text.
+        .on_input_change(|s: &mut State, _| {
+            s.sync_focused();
+            s.dirty = true;
+        })
+        .on_input_key(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| {
+            // `?` is the keymap's one plain key (spec, "Keymap"): it opens the keymap overlay
+            // instead of typing, so the note never receives it.
+            if let Key::Text(c) = &ev.key {
+                if c.as_str() == "?" {
+                    s.open_overlay();
+                    return true;
+                }
+            }
+            // The arrows cross block boundaries at the note's edges: Up out of a block's first
+            // line lands at the end of the block above, Down out of its last line at the start
+            // of the block below. A selection keeps the arrows for its own motion.
+            let caret = s.edit.anchor == s.edit.focus;
+            let lines = s.edit.text.lines().count();
+            let line = s.edit.line_of_byte(s.edit.focus);
+            if !ev.mods.shift && caret && line == 0 && s.focused > 0 {
+                if ev.key == Key::Up {
+                    let end = s.blocks[s.focused - 1].content.len();
+                    s.focus_block(s.focused - 1, end);
+                    return true;
+                }
+            }
+            if !ev.mods.shift && caret && line + 1 >= lines.max(1) && s.focused + 1 < s.blocks.len() {
+                if ev.key == Key::Down {
+                    s.focus_block(s.focused + 1, 0);
+                    return true;
+                }
+            }
+            false
+        })
+}
+
 /// The status line (GLOSSARY): the note's title and save-state dot at the left end, the word
-/// count and the `?` hint at the right, nothing else. The dot is bright while the buffer
-/// holds keystrokes the store does not have, dim once they are written (spec, "Status line").
-fn status_line(s: &State, t: &tok::Theme) -> El {
-    let title = derive_title(&s.edit.text);
+/// count and the `?` hint at the right, nothing else. The dot is bright while the buffer holds
+/// keystrokes the store does not have, dim once they are written (spec, "Status line").
+fn status_line(s: &State, t: &tok::Theme, source: &str) -> El {
+    let title = derive_title(source);
     let shown = if title.is_empty() { "untitled" } else { title.as_str() };
-    let words = s.edit.text.split_whitespace().count();
+    let words = source.split_whitespace().count();
 
     // The title's element shrinks below its text's width and cuts with an ellipsis, so a long
     // title never pushes the word count off the window.
@@ -534,11 +722,43 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
 }
 
-/// Named states for `--snap` goldens: the capture loop's surfaces as the tooling renders them.
-/// Headless runs open a throwaway store, so the Palette scene seeds it freely.
+/// The mixed note the inline-render scenes show: every construct the ticket names, one note.
+const MIXED_NOTE: &str = "\
+# harbor lights
+
+ships after dark keep their own weather.
+
+- [ ] chart the pier
+- [x] warm the lantern
+
+| port | notes |
+| ---- | ----- |
+| pier | lanterns |
+| quay | fog |
+
+```rust
+fn main() {
+    println!(\"harbor\");
+}
+```
+
+> the tide keeps its own list.
+
+---
+";
+
+/// Named states for `--snap` goldens: the inline-render surfaces as the tooling renders them.
+/// Headless runs open a throwaway store, so no scene touches a real note.
 const SCENES: &[(&str, fn(&mut State))] = &[
     ("typed", |s| {
-        s.edit.replace_text("# wax tablets\n\nwipe, write, wipe.\n");
+        s.load_source("# wax tablets\n\nwipe, write, wipe.\n");
+    }),
+    ("inline", |s| {
+        // The mixed note with the cursor mid-note: the paragraph under the cursor shows its
+        // raw source, everything else renders formatted.
+        s.load_source(MIXED_NOTE);
+        let at = s.blocks[1].content.len();
+        s.focus_block(1, at);
     }),
     ("palette", |s| {
         // A fixed clock keeps the seeded recency deterministic.
@@ -562,23 +782,23 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     // The status line's three looks. `--at 0.4` keeps the dirty scenes inside the 0.5 s
     // autosave debounce, so the dot is still bright when the frame is taken.
     ("status-dirty", |s| {
-        s.edit.replace_text("# wax tablets\n\nwipe, write, wipe.\n");
+        s.load_source("# wax tablets\n\nwipe, write, wipe.\n");
         s.dirty = true;
         s.dirty_since = None;
     }),
     ("status-flushed", |s| {
-        s.edit.replace_text("# wax tablets\n\nwipe, write, wipe.\n");
+        s.load_source("# wax tablets\n\nwipe, write, wipe.\n");
         s.save();
     }),
     ("status-long-title", |s| {
-        s.edit.replace_text(
+        s.load_source(
             "a note whose first line runs on and on far past the width of the window, longer than the status line has any room for, so the title has to be cut\n\nbody\n",
         );
         s.dirty = true;
         s.dirty_since = None;
     }),
     ("keymap", |s| {
-        s.edit.replace_text("# wax tablets\n\nwipe, write, wipe.\n");
+        s.load_source("# wax tablets\n\nwipe, write, wipe.\n");
         s.open_overlay();
     }),
 ];
@@ -622,9 +842,14 @@ mod tests {
             .unwrap_or_else(|| panic!("{key} is on screen"))
     }
 
-    /// What the note surface shows.
+    /// What the focused block's editor shows: the block's raw markdown source.
     fn note_text(rt: &Runtime<State>) -> String {
         element(rt, "note-edit").text.unwrap_or_default()
+    }
+
+    /// Whether some element on screen has role `role` and shows `text`.
+    fn shows(rt: &Runtime<State>, role: &str, text: &str) -> bool {
+        rt.elements().into_iter().any(|e| e.role == role && e.text.as_deref() == Some(text))
     }
 
     /// Types `s` into the focused field, Return included, then commits the frame.
@@ -639,6 +864,12 @@ mod tests {
     /// Presses a Ctrl chord (`c`) and commits the frame.
     fn cmd(rt: &mut Runtime<State>, c: char) {
         rt.key(KeyEvent { key: Key::Command(c), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+    }
+
+    /// Presses one key and commits the frame.
+    fn press(rt: &mut Runtime<State>, key: Key) {
+        rt.key(KeyEvent { key, mods: Mods::default() });
         rt.frame(1.0 / 60.0);
     }
 
@@ -722,7 +953,8 @@ mod tests {
     }
 
     /// The full loop: type a note, end the session, start fresh, find it in the Palette, open
-    /// it, see it whole.
+    /// it — inline render shows the first block's raw source under the cursor, the rest
+    /// formatted.
     #[test]
     fn a_fresh_session_finds_and_reopens_the_note_whole() {
         let dir = TempDir::new().unwrap();
@@ -747,7 +979,11 @@ mod tests {
         rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
         rt.frame(1.0 / 60.0);
         assert!(rt.find("palette").is_none(), "Enter opens the chosen note and the Palette closes");
-        assert_eq!(note_text(&rt), source, "the reopened note renders whole");
+        assert_eq!(note_text(&rt), "# wax tablets", "the reopened note's first block shows its raw source");
+        assert!(
+            shows(&rt, "text", "wipe, write, wipe."),
+            "the second block renders formatted"
+        );
     }
 
     /// Esc closes the Palette with nothing opened, and the note in progress is untouched.
@@ -792,7 +1028,7 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert!(rt.find("palette").is_none(), "the click opened the note and closed the Palette");
-        assert_eq!(note_text(&rt), "# wax\n", "the clicked hit's note is the one open");
+        assert_eq!(note_text(&rt), "# wax", "the clicked hit's note is the one open");
     }
 
     /// The status line shows the title and save dot at its left, the word count and the `?`
@@ -805,7 +1041,9 @@ mod tests {
         assert_eq!(element(&rt, "status-words").text.as_deref(), Some("0 words"));
         assert!(rt.find("keymap-hint").is_some(), "the ? hint sits at the right end");
 
-        type_keys(&mut rt, "# wax tablets\n\nwipe, write, wipe.\n");
+        type_keys(&mut rt, "# wax tablets");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "wipe, write, wipe.");
         assert_eq!(
             element(&rt, "status-title").text.as_deref(),
             Some("wax tablets"),
@@ -927,5 +1165,231 @@ mod tests {
         rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
         rt.frame(1.0 / 60.0);
         assert!(rt.find("keymap-overlay").is_none(), "Esc still closes it");
+    }
+
+    /// Every block renders formatted except the one holding the cursor, which shows its raw
+    /// source and stays editable (the ticket's first box, write-forward).
+    #[test]
+    fn all_blocks_render_formatted_and_the_focused_block_shows_raw_source() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+
+        type_keys(&mut rt, "para one");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "para two");
+
+        // Block 0 left the cursor: it renders formatted, and its text is on screen as prose.
+        assert!(shows(&rt, "text", "para one"), "the block above the cursor renders formatted");
+        // Block 1 holds the cursor: its raw source is in the editor, editable.
+        assert_eq!(note_text(&rt), "para two", "the focused block shows its raw source");
+        type_keys(&mut rt, " and more");
+        assert_eq!(note_text(&rt), "para two and more", "the raw source stays editable");
+    }
+
+    /// Enter at a block's end starts a new block: the note's source grows a blank line between
+    /// the old block's last line and the new one, and the new one takes the cursor.
+    #[test]
+    fn enter_at_a_blocks_end_starts_a_new_block() {
+        let dir = TempDir::new().unwrap();
+        let mut rt = rt_over(&dir);
+
+        type_keys(&mut rt, "para one");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "para two");
+        assert!(rt.find("block-1").is_some(), "the new block exists");
+        assert_eq!(note_text(&rt), "para two", "the new block holds the cursor");
+
+        rt.frame(AUTOSAVE_DEBOUNCE + 0.1);
+        let hits = Store::open(dir.path().join("notes.db"))
+            .unwrap()
+            .search("para", 10, unix_now())
+            .expect("search runs");
+        assert_eq!(hits.len(), 1, "the note saved once");
+        assert_eq!(
+            Store::open(dir.path().join("notes.db")).unwrap().note_source(hits[0].id).unwrap(),
+            "para one\n\npara two",
+            "the source keeps both blocks with one blank line between them"
+        );
+    }
+
+    /// Enter mid-block breaks the block's own line instead: the raw source is where multi-line
+    /// constructs (tables, fences) are built line by line.
+    #[test]
+    fn enter_mid_block_breaks_the_blocks_own_line() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        type_keys(&mut rt, "alpha");
+        press(&mut rt, Key::Left);
+        press(&mut rt, Key::Enter);
+        assert_eq!(note_text(&rt), "alph\na", "Enter inside the block breaks its line");
+    }
+
+    /// Steps the clock until every spring has settled, so laid-out rects are final.
+    fn settle(rt: &mut Runtime<State>) {
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    /// Appending only touches the last block: earlier blocks keep their keys, their rendered
+    /// text and their laid-out places — nothing above the typing remounts (the ticket's
+    /// stable-keys box).
+    #[test]
+    fn appending_only_touches_the_last_block() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+
+        type_keys(&mut rt, "para one");
+        press(&mut rt, Key::Enter); // block 0 renders; block 1 takes the cursor
+        settle(&mut rt);
+        let before = rt.presented("block-0").expect("the rendered block is presented").0;
+
+        type_keys(&mut rt, "para two");
+        settle(&mut rt);
+        let after = rt.presented("block-0").expect("the rendered block is presented").0;
+        assert_eq!(after, before, "typing in the last block never moves an earlier one");
+        assert!(shows(&rt, "text", "para one"), "and its rendered text is unchanged");
+
+        press(&mut rt, Key::Enter); // and appending a whole new block doesn't either
+        type_keys(&mut rt, "para three");
+        settle(&mut rt);
+        let appended = rt.presented("block-0").expect("the rendered block is presented").0;
+        assert_eq!(appended, before, "a new block after the rest never moves an earlier one");
+        assert!(rt.find("block-2").is_some(), "the appended block is the last one");
+        assert!(rt.find("block-3").is_none(), "no block beyond it exists");
+    }
+
+    /// The arrows navigate blocks: Up out of a block's first line lands at the end of the block
+    /// above, Down out of its last line at the start of the block below.
+    #[test]
+    fn arrows_navigate_blocks() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        type_keys(&mut rt, "one");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "two");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "three");
+        assert_eq!(note_text(&rt), "three", "the cursor starts in the last block");
+
+        press(&mut rt, Key::Up);
+        assert_eq!(note_text(&rt), "two", "Up out of the last block's first line crosses up");
+        assert_eq!(element(&rt, "note-edit").edit_range, Some([3, 3]), "and lands at that block's end");
+
+        press(&mut rt, Key::Up);
+        assert_eq!(note_text(&rt), "one");
+        assert_eq!(element(&rt, "note-edit").edit_range, Some([3, 3]), "Up again crosses once more, at the block's end");
+
+        press(&mut rt, Key::Down);
+        assert_eq!(note_text(&rt), "two", "Down out of the last line crosses down");
+        assert_eq!(element(&rt, "note-edit").edit_range, Some([0, 0]), "and lands at that block's start");
+
+        press(&mut rt, Key::Down);
+        assert_eq!(note_text(&rt), "three", "Down again crosses into the last block");
+        assert_eq!(element(&rt, "note-edit").edit_range, Some([0, 0]));
+    }
+
+    /// Clicking a rendered block puts the cursor in it, at the end of the source line nearest
+    /// the click (the ticket's click box; the click's height is what 04 maps).
+    #[test]
+    fn clicking_a_rendered_block_focuses_it_at_the_nearest_position() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+
+        // A note whose second block is a four-line code fence, then leave it: it renders
+        // formatted, and the click lands in its lower lines.
+        type_keys(&mut rt, "intro");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "```");
+        press(&mut rt, Key::Enter); // the fence is open: Enter breaks lines inside it
+        type_keys(&mut rt, "line one");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "line two");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "line three");
+        assert!(shows(&rt, "text", "intro"), "the first block renders while the fence is being written");
+
+        // Leave the fence block by clicking the rendered paragraph above it: the fence block
+        // renders formatted, four source lines tall.
+        let (px, py) = rt.find("block-0").expect("the rendered paragraph is findable");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(note_text(&rt), "intro", "the click put the cursor in the paragraph block");
+        settle(&mut rt); // the fence block's mount height settles before the click is placed
+
+        let [x, y, w, h] = rt.presented("block-1").expect("the rendered fence is presented").0;
+        rt.pointer_down(x + w / 2.0, y + h * 0.8);
+        rt.pointer_up(x + w / 2.0, y + h * 0.8);
+        rt.frame(1.0 / 60.0);
+
+        let source = "```\nline one\nline two\nline three";
+        assert_eq!(note_text(&rt), source, "the click put the cursor in the fence block");
+        assert_eq!(
+            element(&rt, "note-edit").edit_range,
+            Some([source.len(), source.len()]),
+            "at the end of the source line nearest the click"
+        );
+
+        // And the cursor is live there: typing lands in that line of the raw source.
+        type_keys(&mut rt, "!");
+        assert_eq!(note_text(&rt), "```\nline one\nline two\nline three!", "typing continues the clicked line");
+    }
+
+    /// The mixed note typed through the Runtime: every construct the ticket names renders —
+    /// headings, task lists, GFM tables, syntax-colored code fences, quotes and rules — while
+    /// the block holding the cursor shows its raw source (the ticket's headless box).
+    #[test]
+    fn a_mixed_note_types_through_and_renders_its_constructs() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+
+        // A heading, then a paragraph.
+        type_keys(&mut rt, "# harbor lights");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "ships after dark keep their own weather.");
+        press(&mut rt, Key::Enter);
+
+        // A task list: two items, each its own block.
+        type_keys(&mut rt, "- [ ] chart the pier");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "- [x] warm the lantern");
+        press(&mut rt, Key::Enter);
+
+        // A GFM table, typed row by row: while every line is a pipe row, Enter keeps taking
+        // rows; the blank line after the last row lets go.
+        type_keys(&mut rt, "| port | notes |");
+        press(&mut rt, Key::Enter);
+        assert!(note_text(&rt).contains('\n'), "Enter inside a table-in-progress breaks its line");
+        type_keys(&mut rt, "| ---- | ----- |");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "| pier | lanterns |");
+        press(&mut rt, Key::Enter);
+        press(&mut rt, Key::Enter); // off the empty line: the table lets go
+
+        // A fenced rust block: the fence stays open until its closer, Enter breaking lines the
+        // while.
+        type_keys(&mut rt, "```rust");
+        press(&mut rt, Key::Enter);
+        assert!(note_text(&rt).starts_with("```rust\n"), "Enter inside an open fence breaks its line");
+        type_keys(&mut rt, "fn main() {");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "println!(\"harbor\");");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "}");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "```");
+        press(&mut rt, Key::Enter); // the fence closed: a new block starts
+
+        // A quote and a rule.
+        type_keys(&mut rt, "> the tide keeps its own list.");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "---");
+        press(&mut rt, Key::Enter); // the rule renders; a new block takes the cursor
+        press(&mut rt, Key::Up); // and the cursor goes back into the rule: raw source on screen
+
+        assert_eq!(note_text(&rt), "---", "the block holding the cursor shows its raw source");
+        assert!(shows(&rt, "heading", "harbor lights"), "the heading renders");
+        assert!(shows(&rt, "text", "ships after dark keep their own weather."), "the paragraph renders");
+        assert!(rt.elements().into_iter().filter(|e| e.role == "checkbox").count() >= 2, "the task list renders its checkboxes");
+        assert!(shows(&rt, "text", "chart the pier"), "the unchecked task renders");
+        assert!(shows(&rt, "text", "warm the lantern"), "the checked task renders");
+        assert!(rt.elements().into_iter().any(|e| e.role == "table"), "the GFM table renders");
+        assert!(rt.elements().into_iter().any(|e| e.role == "code"), "the code fence renders");
+        assert!(rt.elements().into_iter().any(|e| e.role == "blockquote"), "the quote renders");
     }
 }

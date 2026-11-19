@@ -1,8 +1,10 @@
 //! tabula-core: tabula's note model and store, pure Rust with no UI dependency.
 //! The Rune binary builds on this; everything here is testable as a plain library.
 
+pub mod blocks;
 pub mod note;
 pub mod store;
 
+pub use blocks::{Block, ends_in_open_fence, merge_blocks, split_blocks};
 pub use note::{derive_title, frontmatter_tags, split_source};
 pub use store::{NoteId, SearchHit, Store};
