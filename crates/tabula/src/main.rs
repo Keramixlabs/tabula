@@ -53,6 +53,14 @@
 //! its three colours — the choice applies the same frame, and the app config under the XDG
 //! config home ([`crate::config`]) remembers it across launches.
 //!
+//! `Ctrl+E` (ticket 12) exports the open note as markdown: the native save dialog asks for a
+//! destination — its default file name the note's title, slugified (tabula-core's
+//! [`tabula_core::export`]) — and the answered path receives the stored source itself,
+//! byte for byte, frontmatter and body (ADR-0003: markdown export reassembles source
+//! verbatim). The buffer flushes before the dialog asks, so the export and the store (in
+//! File mode, the file) hold the same bytes; File mode's export is export-as elsewhere, its
+//! own file untouched. Cancelling writes nothing, and the note is exactly where it was.
+
 //! The typography (ticket 09) is deliberate, pure data too ([`crate::typography`]): the
 //! prose sans is Inter and the code mono IBM Plex Mono, the four faces embedded so the app
 //! renders identically on any machine; prose is 15 on 24 everywhere — editor and rendered
@@ -63,9 +71,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rune::{AppSpec, Color, Cx, Drag, El, KeyEvent, Key, Phase, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{AppSpec, Color, Cx, Drag, El, FileDialogOptions, FileDialogResult, KeyEvent, Key, Phase, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
 use rune_kit::markdown::Markdown;
 use rune_kit::Kit;
+use tabula_core::export;
 use tabula_core::file_mode;
 use tabula_core::{Block, ListedNote, NoteId, SearchHit, Store, derive_title, ends_in_open_fence, headings, merge_blocks, relative_date, split_blocks};
 
@@ -88,6 +97,7 @@ const KEYMAP: &[(&str, &str)] = &[
     ("Ctrl+O", "open the All Notes list"),
     ("Ctrl+Shift+O", "toggle the Outline pane"),
     ("Ctrl+T", "pick the theme"),
+    ("Ctrl+E", "export the note as markdown"),
     ("Ctrl+S", "save the note now"),
     ("Ctrl+Z", "undo the last edit"),
     ("?", "toggle this keymap"),
@@ -469,6 +479,36 @@ impl State {
         }
         self.dirty = false;
         self.dirty_since = None;
+    }
+
+    /// Ctrl+E: exports the open note as markdown (ticket 12) — the stored source itself, byte
+    /// for byte — to wherever the native save dialog names (spec, "Export"). The buffer
+    /// flushes first, so the bytes the dialog answers with are exactly the bytes the store —
+    /// or, in File mode (GLOSSARY), the file — holds, and the dialog's default file name is
+    /// the note's title, slugified ([`export::file_name`]). The dialog's answer writes the
+    /// export atomically on a later frame; cancelling writes nothing, and the note is
+    /// exactly where it was.
+    fn export(&mut self, tx: &mut Tx) {
+        self.save();
+        self.sync_focused();
+        let source = self.source();
+        let options = FileDialogOptions {
+            title: "Export note".into(),
+            file_name: Some(export::file_name(&source)),
+            ..FileDialogOptions::default()
+        }
+        .filter("Markdown", &["md"]);
+        tx.save_file(options, move |_: &mut State, result: FileDialogResult, _: &mut Tx| {
+            match result {
+                Ok(Some(path)) => {
+                    if let Err(e) = export::save(&path, &source) {
+                        eprintln!("tabula: exporting the note to {} failed: {e}", path.display());
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("tabula: the export dialog failed: {e}"),
+            }
+        });
     }
 
     /// Opens the keymap overlay over the note: the note yields focus, and `?` or Esc closes.
@@ -1481,7 +1521,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 /// toggle), and Esc for a Palette, the Outline pane or a list that somehow outlived its own
 /// modal dismissal. While a modal surface is the one thing on screen — the keymap overlay or
 /// the All Notes list — no other chord acts until `?`/Esc closes it.
-fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.overlay {
         return match &ev.key {
             Key::Text(t) if t.as_str() == "?" => {
@@ -1544,6 +1584,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         Key::Command('t') => {
             s.open_theme_picker();
+            true
+        }
+        Key::Command('e') => {
+            s.export(tx);
             true
         }
         Key::Command('s') => {
@@ -1795,7 +1839,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Env, Ime, Mods, Runtime};
+    use rune::{Env, FileDialogKind, Ime, Mods, Runtime};
     use tempfile::TempDir;
 
     /// The full app over `state` at `size`, driven through the app's own text system — the
@@ -3750,5 +3794,154 @@ mod tests {
         let i = KEYMAP.iter().position(|(chord, _)| *chord == "Ctrl+T").expect("the shipped keymap holds the picker's chord");
         assert_eq!(element(&rt, &format!("keymap-chord-{i}")).text.as_deref(), Some("Ctrl+T"), "the overlay lists the picker's chord");
         assert_eq!(element(&rt, &format!("keymap-what-{i}")).text.as_deref(), Some("pick the theme"), "and says what it does");
+    }
+
+    /// Ticket 12's first box, end to end: Ctrl+E opens the native save dialog — Save kind,
+    /// markdown filter, the note's title slugified as the default file name — and the
+    /// answered path receives the stored source byte for byte. The chord flushes the buffer
+    /// first, so the export and the store hold the same bytes.
+    #[test]
+    fn ctrl_e_exports_the_note_byte_for_byte_through_the_save_dialog() {
+        let dir = TempDir::new().unwrap();
+        let mut rt = rt_over(&dir);
+
+        type_keys(&mut rt, "# wax tablets");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "wipe, write, wipe.");
+        rt.frame(0.1); // inside the debounce: the buffer holds what the store does not
+
+        cmd(&mut rt, 'e');
+        let (kind, options) = rt.file_dialog().expect("Ctrl+E opened the save dialog");
+        assert_eq!(kind, FileDialogKind::Save, "the export asks for a destination to write");
+        assert_eq!(options.title, "Export note");
+        assert_eq!(options.file_name.as_deref(), Some("wax-tablets.md"), "the default file name is the title, slugified");
+        assert_eq!(
+            options.filters,
+            vec![("Markdown".to_owned(), vec!["md".to_owned()])],
+            "the dialog offers markdown files"
+        );
+
+        let out = dir.path().join("exported.md");
+        rt.resolve_file_dialog(Some(out.clone())).unwrap();
+        rt.frame(1.0 / 60.0);
+
+        // The export is the stored source: the flush and the export hold the same bytes.
+        let store = Store::open(dir.path().join("notes.db")).unwrap();
+        let hits = store.search("wax", 10, unix_now()).expect("search runs");
+        assert_eq!(hits.len(), 1, "the chord flushed the buffer into the store on its way");
+        let stored = store.note_source(hits[0].id).unwrap();
+        assert_eq!(stored, "# wax tablets\n\nwipe, write, wipe.");
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            stored.as_bytes(),
+            "the exported file is byte-identical to the stored source"
+        );
+        assert_eq!(note_text(&rt), "wipe, write, wipe.", "and the note is exactly where it was");
+    }
+
+    /// A note with frontmatter exports it verbatim — the block and the body are the export's
+    /// bytes — and the frontmatter's `title` names the export's file (ticket 12's first and
+    /// second boxes).
+    #[test]
+    fn a_note_with_frontmatter_exports_it_verbatim() {
+        let source = "---\ntitle: harbor lights\ntags: [capture]\nauthor: raz\n---\n\nships after dark.\n";
+        let dir = TempDir::new().unwrap();
+        let mut rt = rt_over_source(&dir, source);
+
+        cmd(&mut rt, 'e');
+        let (_, options) = rt.file_dialog().expect("the save dialog opened");
+        assert_eq!(options.file_name.as_deref(), Some("harbor-lights.md"), "the frontmatter's title names the export");
+
+        let out = dir.path().join("harbor-lights.md");
+        rt.resolve_file_dialog(Some(out)).unwrap();
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(
+            std::fs::read(dir.path().join("harbor-lights.md")).unwrap(),
+            source.as_bytes(),
+            "frontmatter and body, every byte of the source, are the export's"
+        );
+    }
+
+    /// File mode's export-as elsewhere (ticket 12's third box): Ctrl+E exports the buffer to
+    /// the dialog's answer — the export holds the file's bytes — while the file itself and the
+    /// store are exactly where they were.
+    #[test]
+    fn file_mode_exports_as_elsewhere_without_touching_the_file() {
+        let dir = TempDir::new().unwrap();
+        let source = "---\ntitle: wax tablets\n---\n\nwipe, write, wipe.\n";
+        let mut rt = rt_over_file(&dir, "note.md", source);
+
+        cmd(&mut rt, 'e');
+        let (kind, options) = rt.file_dialog().expect("Ctrl+E opened the save dialog");
+        assert_eq!(kind, FileDialogKind::Save);
+        assert_eq!(options.file_name.as_deref(), Some("wax-tablets.md"));
+
+        let elsewhere = dir.path().join("elsewhere.md");
+        rt.resolve_file_dialog(Some(elsewhere)).unwrap();
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(file_bytes(&dir, "note.md"), source, "the buffer's own file is exactly where it was");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("elsewhere.md")).unwrap(),
+            source,
+            "the export-as holds the same bytes elsewhere"
+        );
+        assert_eq!(
+            file_session_store(&dir).note_count().expect("the count reads"),
+            0,
+            "no store write happened on the way"
+        );
+    }
+
+    /// Cancelling the save dialog writes nothing (ticket 12): no file lands anywhere, the
+    /// note keeps its place, and the flush the chord made is the only thing that happened.
+    #[test]
+    fn cancelling_the_export_writes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let mut rt = rt_over(&dir);
+
+        type_keys(&mut rt, "a thought");
+        rt.frame(0.1); // inside the debounce
+        cmd(&mut rt, 'e');
+        assert!(rt.file_dialog().is_some(), "the dialog is open before the cancel");
+        rt.resolve_file_dialog(None).unwrap();
+        rt.frame(1.0 / 60.0);
+
+        let exported: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
+            .collect();
+        assert!(exported.is_empty(), "cancelling the export wrote no file");
+        assert_eq!(note_text(&rt), "a thought", "the note is exactly where it was");
+        let hits = Store::open(dir.path().join("notes.db"))
+            .unwrap()
+            .search("thought", 10, unix_now())
+            .expect("search runs");
+        assert_eq!(hits.len(), 1, "the chord's flush is the only thing that happened");
+    }
+
+    /// The `?` overlay documents the export chord (ticket 12's keymap box).
+    #[test]
+    fn the_keymap_overlay_documents_the_export() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+
+        let i = KEYMAP
+            .iter()
+            .position(|(chord, _)| *chord == "Ctrl+E")
+            .expect("the shipped keymap holds the export's chord");
+        assert_eq!(
+            element(&rt, &format!("keymap-chord-{i}")).text.as_deref(),
+            Some("Ctrl+E"),
+            "the overlay lists the export's chord"
+        );
+        assert_eq!(
+            element(&rt, &format!("keymap-what-{i}")).text.as_deref(),
+            Some("export the note as markdown"),
+            "and says what it does"
+        );
     }
 }
