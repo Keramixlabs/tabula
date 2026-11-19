@@ -5,10 +5,13 @@
 use tabula_core::{NoteId, Store};
 use tempfile::TempDir;
 
+/// The passphrase every test store here is sealed with (ADR-0004).
+const PASSPHRASE: &str = "wax and lanterns";
+
 /// A store backed by `notes.db` in a private temp directory that outlives the store.
 fn harness() -> (TempDir, Store) {
     let dir = TempDir::new().expect("a fresh temp directory");
-    let store = Store::open(dir.path().join("notes.db")).expect("the store opens");
+    let store = Store::open(dir.path().join("notes.db"), PASSPHRASE).expect("the store opens");
     (dir, store)
 }
 
@@ -288,7 +291,7 @@ fn a_backup_opens_as_a_valid_store_with_identical_content() {
         .expect("the note saves");
     let snapshot = store.backup(NOW + 60.0).expect("the backup writes");
 
-    let copy = Store::open(&snapshot).expect("the snapshot opens as a store");
+    let copy = Store::open(&snapshot, PASSPHRASE).expect("the snapshot opens as a store");
     assert!(copy.integrity_ok().expect("the integrity check runs"), "the snapshot is integrity-checked");
     assert_eq!(copy.note_count().expect("the count reads"), 2);
     assert_eq!(
@@ -346,7 +349,7 @@ fn a_backup_leaves_the_live_database_byte_for_byte_what_it_was() {
 fn an_empty_store_backs_up_to_an_empty_valid_snapshot() {
     let (_dir, store) = harness();
     let snapshot = store.backup(NOW).expect("the backup writes");
-    let copy = Store::open(&snapshot).expect("the snapshot opens as a store");
+    let copy = Store::open(&snapshot, PASSPHRASE).expect("the snapshot opens as a store");
     assert!(copy.integrity_ok().expect("the integrity check runs"));
     assert_eq!(copy.note_count().expect("the count reads"), 0);
 }

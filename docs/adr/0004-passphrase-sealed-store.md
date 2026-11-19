@@ -30,3 +30,6 @@ Decisions:
 - **Backups are sealed the same way**: a snapshot is the serialized database sealed with
   the same key, so a backup is still one copyable file — unreadable without the passphrase,
   like the live store.
+- **Accepted cost, concurrency**: the file is replaced whole on every save, so two windows
+  over one store are last-writer-whole-file rather than v1's SQLite-busy refusal. v1 already
+  left concurrent writers uncoordinated; a single-user note store takes the simpler model.

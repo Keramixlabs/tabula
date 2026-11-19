@@ -39,3 +39,7 @@ _Avoid_: TOC, sidebar
 **All Notes**:
 The browsable list of every note — recent first, fuzzy-filterable — the Palette's big brother, opened with `Ctrl+O`.
 _Avoid_: library, archive
+
+**Sealed store**:
+The note database at rest — encrypted whole under the passphrase, unlocked once per launch (ADR-0004). No readable byte of any note is ever on disk.
+_Avoid_: encrypted database, vault, keychain
