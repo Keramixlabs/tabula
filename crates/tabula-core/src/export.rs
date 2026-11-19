@@ -1,8 +1,10 @@
-//! Markdown export's pure half (ticket 12; ADR-0003's markdown side): the export is the
-//! Note's stored source itself, reassembled verbatim — frontmatter block and body, byte for
-//! byte — written wherever the save dialog names. Nothing is reformatted and nothing is
-//! dropped on the way out: what tabula stored is what any other markdown tool reads
-//! (spec, "Export"; user story 25).
+//! Exports (ticket 12, ticket 13; ADR-0003) — the note leaving the app by the user's hand.
+//! Markdown export is the Note's stored source itself, reassembled verbatim — frontmatter
+//! block and body, byte for byte — written wherever the save dialog names. PDF export is
+//! [`crate::pdf`]'s: the source converts to Typst and compiles to a PDF with selectable text
+//! through the same save flow (spec, "Export"). Nothing is reformatted and nothing is dropped
+//! on the way out of a markdown export: what tabula stored is what any other markdown tool
+//! reads (user story 25).
 
 use std::io;
 use std::path::Path;
@@ -14,9 +16,21 @@ use crate::note::derive_title;
 /// (spec: "defaulting the filename to the note's title"). A Note with no title of its own
 /// exports as `untitled.md`, the same name the status line calls it.
 pub fn file_name(source: &str) -> String {
+    file_name_with_ext(source, "md")
+}
+
+/// A Note's PDF export's default file name (ticket 13): the same title, the same slug, with
+/// `.pdf` on the end — the two exports of one chord name the note the same way, only the
+/// suffix differs.
+pub fn pdf_file_name(source: &str) -> String {
+    file_name_with_ext(source, "pdf")
+}
+
+/// A Note's export's default file name with `ext` on the end.
+fn file_name_with_ext(source: &str, ext: &str) -> String {
     let slug = slugify(&derive_title(source));
     let base = if slug.is_empty() { "untitled" } else { slug.as_str() };
-    format!("{base}.md")
+    format!("{base}.{ext}")
 }
 
 /// A title as a file-name slug: lowercased, every run of characters a file name never
@@ -42,12 +56,19 @@ fn slugify(title: &str) -> String {
     slug
 }
 
-/// Writes the export to `path`, atomically, byte for byte: the bytes land in a sibling
-/// temporary first, then one rename replaces whatever `path` held — a reader never sees half
-/// a Note, and a failed write leaves the old file whole (the same atomic write File mode
-/// saves through, `file_mode::save_source`).
+/// Writes the markdown export to `path`, atomically, byte for byte: the bytes land in a
+/// sibling temporary first, then one rename replaces whatever `path` held — a reader never
+/// sees half a Note, and a failed write leaves the old file whole (the same atomic write File
+/// mode saves through, `file_mode::save_source`).
 pub fn save(path: &Path, source: &str) -> io::Result<()> {
     file_mode::save_source(path, source)
+}
+
+/// Writes a compiled PDF export's bytes to `path`, atomically (ticket 13) — the same
+/// sibling-temp-then-rename as every export and save, so a reader never opens a half-written
+/// PDF and a failed write leaves the old file whole.
+pub fn save_pdf(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    file_mode::save_bytes(path, bytes)
 }
 
 #[cfg(test)]
@@ -88,6 +109,15 @@ mod tests {
     fn a_titles_letters_keep_their_script() {
         assert_eq!(file_name("# Warum? 諦る"), "warum-諦る.md");
         assert_eq!(file_name("# François du Bois"), "françois-du-bois.md");
+    }
+
+    /// The PDF export's default file name (ticket 13) is the same title, the same slug,
+    /// with `.pdf` on the end — the two exports of one chord name the note identically.
+    #[test]
+    fn the_pdf_file_name_is_the_same_slug_with_pdf_on_the_end() {
+        assert_eq!(pdf_file_name("# wax tablets"), "wax-tablets.pdf");
+        assert_eq!(pdf_file_name(""), "untitled.pdf");
+        assert_eq!(pdf_file_name("---\ntitle: harbor lights\n---\n\nbody\n"), "harbor-lights.pdf");
     }
 
     /// The export writes the stored source byte for byte — frontmatter, body, trailing

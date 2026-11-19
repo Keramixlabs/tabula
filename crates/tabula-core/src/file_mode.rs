@@ -22,10 +22,17 @@ pub fn read_source(path: &Path) -> io::Result<String> {
 /// sibling temporary first, then one rename replaces the file in place — a reader (or a
 /// version-control diff) never sees half a note, and a failed write leaves the old file whole.
 pub fn save_source(path: &Path, source: &str) -> io::Result<()> {
+    save_bytes(path, source.as_bytes())
+}
+
+/// Writes whole bytes back to the file, atomically — the same sibling-temp-then-rename a
+/// source save performs, for bytes that are not the note's text (a compiled PDF export,
+/// ticket 13). A reader never sees half a file, and a failed write leaves the old file whole.
+pub fn save_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = sibling_temp(path);
     let written = (|| -> io::Result<()> {
         let mut file = fs::File::create(&tmp)?;
-        io::Write::write_all(&mut file, source.as_bytes())?;
+        io::Write::write_all(&mut file, bytes)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp, path)

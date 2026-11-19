@@ -10,6 +10,14 @@ comrak = "1.0.0"
 # ADR-0001: one SQLite database file is the single note store. `bundled` compiles SQLite in,
 # so the app has no external runtime dependency; FTS5 arrives with the Palette (ticket 02).
 rusqlite = { version = "0.38", features = ["bundled"] }
+# PDF export (ticket 13, ADR-0003): Typst embedded as a library — the note's markdown converts
+# to Typst source and compiles right here, no external tool is ever invoked. `typst-layout`
+# names the `PagedDocument` the compile lays out; `typst-pdf` writes its bytes.
+typst = "0.15.1"
+typst-layout = "0.15.1"
+typst-pdf = "0.15.1"
 
 [dev-dependencies]
+# The extract-and-assert half of ticket 13's core test: reads the compiled PDF's text back.
+pdf-extract = "0.12.1"
 tempfile = { workspace = true }

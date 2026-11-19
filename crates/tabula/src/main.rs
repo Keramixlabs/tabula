@@ -53,13 +53,18 @@
 //! its three colours — the choice applies the same frame, and the app config under the XDG
 //! config home ([`crate::config`]) remembers it across launches.
 //!
-//! `Ctrl+E` (ticket 12) exports the open note as markdown: the native save dialog asks for a
-//! destination — its default file name the note's title, slugified (tabula-core's
-//! [`tabula_core::export`]) — and the answered path receives the stored source itself,
-//! byte for byte, frontmatter and body (ADR-0003: markdown export reassembles source
-//! verbatim). The buffer flushes before the dialog asks, so the export and the store (in
-//! File mode, the file) hold the same bytes; File mode's export is export-as elsewhere, its
-//! own file untouched. Cancelling writes nothing, and the note is exactly where it was.
+//! `Ctrl+E` (tickets 12 and 13) exports the open note: a small picker offers the two
+//! kinds — **markdown**, the stored source itself, byte for byte, frontmatter and body
+//! (ADR-0003: markdown export reassembles source verbatim); **PDF**, the same source
+//! converted to Typst and compiled right inside the app — Typst embedded as a library,
+//! never a shell-out, so the export works on a machine with nothing else installed
+//! (ADR-0003) and its text is selectable (tabula-core's [`tabula_core::pdf`]). Either kind
+//! then asks for a destination through the native save dialog, its default file name the
+//! note's title, slugified ([`tabula_core::export`]), and the answered path receives the
+//! export, written atomically. The buffer flushes before the dialog asks, so the export
+//! and the store — or, in File mode (GLOSSARY), the file — hold the same bytes; File
+//! mode's export is export-as elsewhere, its own file untouched. Cancelling writes nothing,
+//! and the note is exactly where it was.
 
 //! The typography (ticket 09) is deliberate, pure data too ([`crate::typography`]): the
 //! prose sans is Inter and the code mono IBM Plex Mono, the four faces embedded so the app
@@ -76,6 +81,7 @@ use rune_kit::markdown::Markdown;
 use rune_kit::Kit;
 use tabula_core::export;
 use tabula_core::file_mode;
+use tabula_core::pdf;
 use tabula_core::{Block, ListedNote, NoteId, SearchHit, Store, derive_title, ends_in_open_fence, headings, merge_blocks, relative_date, split_blocks};
 
 mod config;
@@ -97,7 +103,7 @@ const KEYMAP: &[(&str, &str)] = &[
     ("Ctrl+O", "open the All Notes list"),
     ("Ctrl+Shift+O", "toggle the Outline pane"),
     ("Ctrl+T", "pick the theme"),
-    ("Ctrl+E", "export the note as markdown"),
+    ("Ctrl+E", "export the note as markdown or PDF"),
     ("Ctrl+S", "save the note now"),
     ("Ctrl+Z", "undo the last edit"),
     ("?", "toggle this keymap"),
@@ -186,6 +192,9 @@ struct State {
     config_path: PathBuf,
     /// The theme picker (`Ctrl+T`) while open.
     theme_picker: Option<ThemePicker>,
+    /// The export picker (`Ctrl+E`) while open (ticket 13): the choice of markdown or PDF
+    /// that opens the save dialog.
+    export_picker: Option<ExportPicker>,
     /// Whole-note snapshots the block-level operations (split, merge, delete) left behind,
     /// one per operation, undone and redone at the app level.
     undo: Vec<Snapshot>,
@@ -211,9 +220,21 @@ struct AllNotes {
     selected: usize,
 }
 
+/// The export picker's two rows (ticket 13): what `Ctrl+E` offers — each row's name and
+/// what it says the export is.
+const EXPORT_KINDS: &[(&str, &str)] = &[
+    ("Markdown", "the stored source, byte for byte"),
+    ("PDF", "selectable text, compiled in-app"),
+];
+
 /// The theme picker while open (ticket 11): the keyboard-chosen gallery row. The gallery
 /// itself is data ([`crate::theme`]); the picker only remembers where the choice sits.
 struct ThemePicker {
+    selected: usize,
+}
+
+/// The export picker while open (ticket 13): the keyboard-chosen row — markdown or PDF.
+struct ExportPicker {
     selected: usize,
 }
 
@@ -266,6 +287,7 @@ impl State {
             // scene — never reads or writes the user's choice.
             config_path: std::env::temp_dir().join(format!("tabula-session-{}.config", std::process::id())),
             theme_picker: None,
+            export_picker: None,
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -481,8 +503,42 @@ impl State {
         self.dirty_since = None;
     }
 
-    /// Ctrl+E: exports the open note as markdown (ticket 12) — the stored source itself, byte
-    /// for byte — to wherever the native save dialog names (spec, "Export"). The buffer
+    /// `Ctrl+E`: opens the export picker (tickets 12 and 13) — the note's two ways out,
+    /// **markdown** ([`State::export`]) and **PDF** ([`State::export_pdf`]), each its own
+    /// row. Enter or a click on a row runs that kind's export; Esc closes, and nothing is
+    /// written. The note's editor gives focus up while the picker is open, and any open
+    /// Palette closes — the picker is the one surface, not a stack.
+    fn open_export_picker(&mut self) {
+        self.palette = None;
+        self.edit.focused = false;
+        self.export_picker = Some(ExportPicker { selected: 0 });
+    }
+
+    /// Closes the export picker without writing anything, the caret back in the note.
+    fn close_export_picker(&mut self) {
+        self.export_picker = None;
+        self.edit.focused = true;
+    }
+
+    /// Moves the keyboard's choice through the export picker's rows, wrapping at both ends.
+    fn move_export_selection(&mut self, step: isize) {
+        let Some(p) = self.export_picker.as_mut() else { return };
+        let len = EXPORT_KINDS.len() as isize;
+        p.selected = (p.selected as isize + step).rem_euclid(len) as usize;
+    }
+
+    /// Exports the kind the click (or Enter's choice) landed on: row 0 markdown, row 1 PDF.
+    fn choose_export_at(&mut self, i: usize, tx: &mut Tx) {
+        self.close_export_picker();
+        if i == 0 {
+            self.export(tx);
+        } else if i == 1 {
+            self.export_pdf(tx);
+        }
+    }
+
+    /// The markdown export's half of the picker (ticket 12): the stored source itself, byte
+    /// for byte, to wherever the native save dialog names (spec, "Export"). The buffer
     /// flushes first, so the bytes the dialog answers with are exactly the bytes the store —
     /// or, in File mode (GLOSSARY), the file — holds, and the dialog's default file name is
     /// the note's title, slugified ([`export::file_name`]). The dialog's answer writes the
@@ -505,6 +561,41 @@ impl State {
                         eprintln!("tabula: exporting the note to {} failed: {e}", path.display());
                     }
                 }
+                Ok(None) => {}
+                Err(e) => eprintln!("tabula: the export dialog failed: {e}"),
+            }
+        });
+    }
+
+    /// The PDF export's half of the picker (ticket 13): the same save flow as markdown —
+    /// the buffer flushes first, then the native save dialog asks for a destination, its
+    /// default file name the note's title slugified with `.pdf` on the end
+    /// ([`export::pdf_file_name`]) — and the answered path receives the note compiled
+    /// through embedded Typst ([`pdf::compile`], ADR-0003): markdown to Typst to PDF, all
+    /// inside the process, its text selectable and nothing outside the app ever invoked.
+    /// Cancelling writes nothing, and the note is exactly where it was.
+    fn export_pdf(&mut self, tx: &mut Tx) {
+        self.save();
+        self.sync_focused();
+        let source = self.source();
+        let options = FileDialogOptions {
+            title: "Export note as PDF".into(),
+            file_name: Some(export::pdf_file_name(&source)),
+            ..FileDialogOptions::default()
+        }
+        .filter("PDF", &["pdf"]);
+        tx.save_file(options, move |_: &mut State, result: FileDialogResult, _: &mut Tx| {
+            match result {
+                Ok(Some(path)) => match pdf::compile(&source, typography::FONT_FILES) {
+                    Ok(bytes) => {
+                        if let Err(e) = export::save_pdf(&path, &bytes) {
+                            eprintln!("tabula: exporting the note to {} failed: {e}", path.display());
+                        }
+                    }
+                    // The compile failure never writes a file: the destination stays
+                    // exactly what it was, and the reason is on stderr.
+                    Err(e) => eprintln!("tabula: compiling the note's PDF failed: {e}"),
+                },
                 Ok(None) => {}
                 Err(e) => eprintln!("tabula: the export dialog failed: {e}"),
             }
@@ -925,6 +1016,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     }
     if let Some(p) = &s.theme_picker {
         focus = focus.child(theme_picker_overlay(p, &kit));
+    }
+    if let Some(p) = &s.export_picker {
+        focus = focus.child(export_picker_overlay(p, &kit));
     }
     if s.overlay {
         focus = focus.child(keymap_overlay(&kit));
@@ -1362,6 +1456,66 @@ fn theme_picker_overlay(p: &ThemePicker, kit: &Kit) -> El {
     )
 }
 
+/// The export picker (tickets 12 and 13): `Ctrl+E`'s two rows — markdown, the stored source
+/// byte for byte; PDF, the note compiled through embedded Typst — pinned over the note.
+/// Up and Down move the chosen kind, Enter or a click opens that kind's save dialog, and
+/// Esc closes with nothing written. The chosen row's fill is the theme's hover state, as
+/// every picker's is.
+fn export_picker_overlay(p: &ExportPicker, kit: &Kit) -> El {
+    let rows = EXPORT_KINDS.iter().enumerate().map(|(i, (name, what))| {
+        row()
+            .key(format!("export-row-{i}"))
+            .role("option")
+            .label(*name)
+            .w_full()
+            .px(12.0)
+            .py(6.0)
+            .gap(10.0)
+            .center_y()
+            .radius(6.0)
+            .fill(if i == p.selected { kit.c.hover } else { Color::TRANSPARENT })
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| s.choose_export_at(i, tx))
+            .child(
+                text(*name)
+                    .key(format!("export-name-{i}"))
+                    .font(status_style())
+                    .color(if i == p.selected { kit.c.text_base } else { kit.c.text_muted }),
+            )
+            .child(
+                text(*what)
+                    .key(format!("export-what-{i}"))
+                    .font(status_style())
+                    .color(kit.c.text_muted),
+            )
+    });
+
+    kit.elevate(
+        col()
+            .key("export-picker")
+            .role("dialog")
+            .label("Export")
+            .pin(Some(40.0), Some(36.0), Some(40.0), None)
+            .fill(kit.c.layer_02)
+            .radius(8.0)
+            .border(1.0, kit.c.border_base)
+            .modal(true, |s: &mut State| s.close_export_picker())
+            .py(10.0)
+            .child(col().px(12.0).child(text("export").font(status_style()).color(kit.c.text_base)))
+            .child(
+                col()
+                    .key("export-rows")
+                    .role("listbox")
+                    .label("Exports")
+                    .pt(8.0)
+                    .px(6.0)
+                    .pb(4.0)
+                    .gap(2.0)
+                    .children(rows),
+            ),
+        &kit.elevation.overlay,
+    )
+}
+
 /// The All Notes list (GLOSSARY): the browsable list of every note, full-window over the
 /// note — the filter box at the top, every note recent first under it, each row showing its
 /// note's title, relative date, snippet and tags. It is a modal: Esc returns to the note
@@ -1569,6 +1723,32 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => false,
         };
     }
+    // The export picker is the surface while it is open (ticket 13): the note's editor
+    // holds no focus, so the arrows and Enter arrive here — Up and Down move the chosen
+    // kind, Enter opens that kind's save dialog, Esc closes without writing anything, and
+    // no other chord acts until it is closed.
+    if s.export_picker.is_some() {
+        return match &ev.key {
+            Key::Up => {
+                s.move_export_selection(-1);
+                true
+            }
+            Key::Down => {
+                s.move_export_selection(1);
+                true
+            }
+            Key::Enter => {
+                let i = s.export_picker.as_ref().expect("the picker just held the choice").selected;
+                s.choose_export_at(i, tx);
+                true
+            }
+            Key::Escape => {
+                s.close_export_picker();
+                true
+            }
+            _ => false,
+        };
+    }
     match &ev.key {
         Key::Command('p') => {
             s.open_palette();
@@ -1587,7 +1767,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Command('e') => {
-            s.export(tx);
+            s.open_export_picker();
             true
         }
         Key::Command('s') => {
@@ -3796,10 +3976,11 @@ mod tests {
         assert_eq!(element(&rt, &format!("keymap-what-{i}")).text.as_deref(), Some("pick the theme"), "and says what it does");
     }
 
-    /// Ticket 12's first box, end to end: Ctrl+E opens the native save dialog — Save kind,
-    /// markdown filter, the note's title slugified as the default file name — and the
-    /// answered path receives the stored source byte for byte. The chord flushes the buffer
-    /// first, so the export and the store hold the same bytes.
+    /// Ticket 12's first box through ticket 13's chord: `Ctrl+E` opens the export picker —
+    /// markdown and PDF its two rows — and the chosen markdown row opens the native save
+    /// dialog: Save kind, markdown filter, the note's title slugified as the default file
+    /// name, the answered path receiving the stored source byte for byte. The chord flushes
+    /// the buffer first, so the export and the store hold the same bytes.
     #[test]
     fn ctrl_e_exports_the_note_byte_for_byte_through_the_save_dialog() {
         let dir = TempDir::new().unwrap();
@@ -3811,7 +3992,21 @@ mod tests {
         rt.frame(0.1); // inside the debounce: the buffer holds what the store does not
 
         cmd(&mut rt, 'e');
-        let (kind, options) = rt.file_dialog().expect("Ctrl+E opened the save dialog");
+        assert!(rt.find("export-picker").is_some(), "Ctrl+E opens the export picker");
+        assert_eq!(element(&rt, "export-name-0").text.as_deref(), Some("Markdown"), "markdown is the picker's first row");
+        assert_eq!(element(&rt, "export-name-1").text.as_deref(), Some("PDF"), "PDF is the picker's second row");
+        settle(&mut rt);
+        let hover = blended_hover(&rt);
+        assert_eq!(element(&rt, "export-row-0").fill, hover, "the markdown row is the chosen one when the picker opens");
+
+        // A click on the markdown row chooses it: the picker closes, the save dialog opens.
+        let (x, y) = rt.find("export-row-0").expect("the markdown row is findable");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("export-picker").is_none(), "choosing a row closes the picker");
+
+        let (kind, options) = rt.file_dialog().expect("the markdown row opened the save dialog");
         assert_eq!(kind, FileDialogKind::Save, "the export asks for a destination to write");
         assert_eq!(options.title, "Export note");
         assert_eq!(options.file_name.as_deref(), Some("wax-tablets.md"), "the default file name is the title, slugified");
@@ -3849,6 +4044,7 @@ mod tests {
         let mut rt = rt_over_source(&dir, source);
 
         cmd(&mut rt, 'e');
+        press(&mut rt, Key::Enter); // the markdown row is the chosen one as the picker opens
         let (_, options) = rt.file_dialog().expect("the save dialog opened");
         assert_eq!(options.file_name.as_deref(), Some("harbor-lights.md"), "the frontmatter's title names the export");
 
@@ -3873,6 +4069,7 @@ mod tests {
         let mut rt = rt_over_file(&dir, "note.md", source);
 
         cmd(&mut rt, 'e');
+        press(&mut rt, Key::Enter); // markdown, the chosen row as the picker opens
         let (kind, options) = rt.file_dialog().expect("Ctrl+E opened the save dialog");
         assert_eq!(kind, FileDialogKind::Save);
         assert_eq!(options.file_name.as_deref(), Some("wax-tablets.md"));
@@ -3904,6 +4101,7 @@ mod tests {
         type_keys(&mut rt, "a thought");
         rt.frame(0.1); // inside the debounce
         cmd(&mut rt, 'e');
+        press(&mut rt, Key::Enter); // into the markdown export's dialog
         assert!(rt.file_dialog().is_some(), "the dialog is open before the cancel");
         rt.resolve_file_dialog(None).unwrap();
         rt.frame(1.0 / 60.0);
@@ -3911,9 +4109,9 @@ mod tests {
         let exported: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
+            .filter(|e| e.path().extension().is_some_and(|x| x == "md" || x == "pdf"))
             .collect();
-        assert!(exported.is_empty(), "cancelling the export wrote no file");
+        assert!(exported.is_empty(), "cancelling the export wrote no file of either kind");
         assert_eq!(note_text(&rt), "a thought", "the note is exactly where it was");
         let hits = Store::open(dir.path().join("notes.db"))
             .unwrap()
@@ -3940,8 +4138,134 @@ mod tests {
         );
         assert_eq!(
             element(&rt, &format!("keymap-what-{i}")).text.as_deref(),
-            Some("export the note as markdown"),
-            "and says what it does"
+            Some("export the note as markdown or PDF"),
+            "and says what it does — both kinds the picker offers (ticket 13)"
         );
+    }
+
+    /// Ticket 13's first box, end to end: `Ctrl+E`, the PDF row, the save dialog, and a
+    /// valid PDF with selectable text on the answered path — the note's own text extracted
+    /// back out of the exported file, no external tool anywhere on the way. The chord
+    /// flushes the buffer first, so the PDF renders exactly the note the store holds.
+    #[test]
+    fn ctrl_e_pdf_row_exports_a_pdf_with_selectable_text() {
+        let dir = TempDir::new().unwrap();
+        let mut rt = rt_over(&dir);
+
+        type_keys(&mut rt, "# harbor lights");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "ships after dark keep their own weather.");
+        rt.frame(0.1); // inside the debounce: the buffer holds what the store does not
+
+        cmd(&mut rt, 'e');
+        press(&mut rt, Key::Down); // the PDF row takes the choice
+        press(&mut rt, Key::Enter);
+        let (kind, options) = rt.file_dialog().expect("the PDF row opened the save dialog");
+        assert_eq!(kind, FileDialogKind::Save, "the PDF export asks for a destination to write");
+        assert_eq!(options.title, "Export note as PDF");
+        assert_eq!(options.file_name.as_deref(), Some("harbor-lights.pdf"), "the default file name is the title, slugified, with .pdf on the end");
+        assert_eq!(
+            options.filters,
+            vec![("PDF".to_owned(), vec!["pdf".to_owned()])],
+            "the dialog offers PDF files"
+        );
+
+        let out = dir.path().join("harbor-lights.pdf");
+        rt.resolve_file_dialog(Some(out.clone())).unwrap();
+        rt.frame(1.0 / 60.0);
+
+        let bytes = std::fs::read(&out).expect("the answered path holds the export");
+        assert!(bytes.starts_with(b"%PDF-"), "the file on disk is a PDF");
+        let text = pdf_extract::extract_text_from_mem(&bytes).expect("the PDF's text extracts");
+        assert!(text.contains("harbor lights"), "the heading's text is in the exported PDF");
+        assert!(text.contains("ships after dark keep their own weather."), "the paragraph's text is in the exported PDF");
+
+        // The flush and the export rendered the same note, and the note is where it was.
+        let store = Store::open(dir.path().join("notes.db")).unwrap();
+        let hits = store.search("harbor", 10, unix_now()).expect("search runs");
+        assert_eq!(hits.len(), 1, "the chord flushed the buffer into the store on its way");
+        assert_eq!(store.note_source(hits[0].id).unwrap(), "# harbor lights\n\nships after dark keep their own weather.");
+        assert_eq!(note_text(&rt), "ships after dark keep their own weather.", "and the note is exactly where it was");
+    }
+
+    /// File mode's PDF export is export-as elsewhere too: the exported PDF holds the file's
+    /// note, and the file itself and the store are exactly where they were.
+    #[test]
+    fn file_mode_exports_the_note_as_pdf_elsewhere() {
+        let dir = TempDir::new().unwrap();
+        let source = "---\ntitle: wax tablets\n---\n\nwipe, write, wipe.\n";
+        let mut rt = rt_over_file(&dir, "note.md", source);
+
+        cmd(&mut rt, 'e');
+        press(&mut rt, Key::Down);
+        press(&mut rt, Key::Enter);
+        let (kind, options) = rt.file_dialog().expect("the PDF row opened the save dialog");
+        assert_eq!(kind, FileDialogKind::Save);
+        assert_eq!(options.file_name.as_deref(), Some("wax-tablets.pdf"), "the frontmatter's title names the export");
+
+        let elsewhere = dir.path().join("elsewhere.pdf");
+        rt.resolve_file_dialog(Some(elsewhere.clone())).unwrap();
+        rt.frame(1.0 / 60.0);
+
+        let bytes = std::fs::read(&elsewhere).expect("the export landed");
+        assert!(bytes.starts_with(b"%PDF-"), "the file on disk is a PDF");
+        let text = pdf_extract::extract_text_from_mem(&bytes).expect("the PDF's text extracts");
+        assert!(text.contains("wipe, write, wipe."), "the file's note is the text the PDF holds");
+        assert_eq!(file_bytes(&dir, "note.md"), source, "the buffer's own file is exactly where it was");
+        assert_eq!(
+            file_session_store(&dir).note_count().expect("the count reads"),
+            0,
+            "no store write happened on the way"
+        );
+    }
+
+    /// Esc closes the export picker without a dialog ever opening: nothing is written, the
+    /// buffer is exactly where it was, and the caret is back in the note.
+    #[test]
+    fn esc_closes_the_export_picker_without_writing_anything() {
+        let dir = TempDir::new().unwrap();
+        let mut rt = rt_over(&dir);
+        type_keys(&mut rt, "a thought");
+        rt.frame(0.1); // inside the debounce
+
+        cmd(&mut rt, 'e');
+        assert!(rt.find("export-picker").is_some(), "the picker is open before the Esc");
+        press(&mut rt, Key::Escape);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("export-picker").is_none(), "Esc closes the export picker");
+        assert!(rt.file_dialog().is_none(), "no save dialog ever opened");
+        assert_eq!(note_text(&rt), "a thought", "the note is exactly where it was");
+        type_keys(&mut rt, "!");
+        assert_eq!(note_text(&rt), "a thought!", "the caret is back in the note");
+        let exported: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "md" || x == "pdf"))
+            .collect();
+        assert!(exported.is_empty(), "nothing was written on the way out");
+    }
+
+    /// While the export picker is open no other chord acts, and the note behind it is inert
+    /// until Esc returns to it — the same hold every modal surface keeps (spec: Esc closes
+    /// overlays).
+    #[test]
+    fn no_chord_opens_another_surface_over_the_export_picker() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        cmd(&mut rt, 'e');
+
+        cmd(&mut rt, 'p');
+        assert!(rt.find("palette").is_none(), "Ctrl+P does not open the Palette over the export picker");
+        cmd(&mut rt, 'o');
+        assert!(rt.find("all-notes").is_none(), "nor the All Notes list");
+        cmd(&mut rt, 't');
+        assert!(rt.find("theme-picker").is_none(), "nor the theme picker");
+        rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("keymap-overlay").is_none(), "not even the keymap overlay's key");
+
+        press(&mut rt, Key::Escape);
+        assert!(rt.find("export-picker").is_none(), "Esc closes the picker");
+        type_keys(&mut rt, "hi");
+        assert_eq!(note_text(&rt), "hi", "and the note is where the caret returns");
     }
 }

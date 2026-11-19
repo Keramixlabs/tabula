@@ -5,6 +5,7 @@ pub mod blocks;
 pub mod export;
 pub mod file_mode;
 pub mod note;
+pub mod pdf;
 pub mod store;
 
 pub use blocks::{Block, Heading, ends_in_open_fence, heading, headings, merge_blocks, split_blocks};

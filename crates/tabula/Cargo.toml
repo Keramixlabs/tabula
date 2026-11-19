@@ -15,4 +15,7 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "f54cbcfa84d995d33
 tabula-core = { path = "../tabula-core" }
 
 [dev-dependencies]
+# The app-side proof that the exported PDF's text is selectable: the Runtime test reads the
+# exported file's text back out (ticket 13's headless box).
+pdf-extract = "0.12.1"
 tempfile = { workspace = true }
