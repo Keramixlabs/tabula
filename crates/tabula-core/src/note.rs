@@ -1,0 +1,146 @@
+//! One Note's source text: the YAML frontmatter block plus the markdown body, kept verbatim
+//! wherever it travels (GLOSSARY: Note; ADR-0001's "raw source"). `title` and `tags` are the
+//! only keys the app reads — for indexing — and every other frontmatter key is the user's
+//! property, round-tripping untouched because the store keeps raw source (spec,
+//! "Frontmatter").
+//!
+//! comrak parses the frontmatter block under its `front_matter_delimiter` rules; the block it
+//! hands back is the source's own verbatim prefix, so the body this module slices out is
+//! byte-true. The two indexed keys are read with a small scalar/list reader rather than a full
+//! YAML library: only `title` (a plain scalar) and `tags` (a list of strings) are ever
+//! interpreted, and nothing else needs to be — round-trip fidelity never depends on parsing.
+
+use comrak::nodes::NodeValue;
+use comrak::{Arena, Options};
+
+/// The delimiter that opens and closes a Note's frontmatter block, as comrak's
+/// `front_matter_delimiter` matches it.
+const FRONTMATTER_DELIMITER: &str = "---";
+
+/// A Note's raw source split at the frontmatter boundary: the block with its delimiters, then
+/// everything after it. Both borrow from `source`, byte for byte.
+pub struct Source<'a> {
+    pub frontmatter: Option<&'a str>,
+    pub body: &'a str,
+}
+
+/// Splits a Note's source into its optional frontmatter block and body.
+pub fn split_source(source: &str) -> Source<'_> {
+    // comrak skips a leading BOM before matching a frontmatter block; keep every offset true
+    // to the original text either way.
+    let stripped = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let bom = source.len() - stripped.len();
+    let Some(raw) = frontmatter_raw(stripped) else {
+        return Source { frontmatter: None, body: &source[bom..] };
+    };
+    // The block comrak parsed is the source's own prefix; fall back to treating the whole
+    // source as body if that ever fails to hold.
+    let split = stripped
+        .get(..raw.len())
+        .filter(|block| *block == raw.as_str())
+        .map(|_| (bom, bom + raw.len()));
+    match split {
+        Some((start, end)) => Source { frontmatter: Some(&source[start..end]), body: &source[end..] },
+        None => Source { frontmatter: None, body: &source[bom..] },
+    }
+}
+
+/// The frontmatter block comrak parsed out of `source`, verbatim with its delimiters, or
+/// `None` when the source opens with no frontmatter.
+fn frontmatter_raw(source: &str) -> Option<String> {
+    let mut options = Options::default();
+    options.extension.front_matter_delimiter = Some(FRONTMATTER_DELIMITER.to_owned());
+    let arena = Arena::new();
+    let root = comrak::parse_document(&arena, source, &options);
+    let first = root.children().next()?;
+    match &first.data.borrow().value {
+        NodeValue::FrontMatter(raw) => Some(raw.clone()),
+        _ => None,
+    }
+}
+
+/// A Note's display title: the frontmatter's `title` when the user set one, else the first
+/// non-blank line of the body with markdown heading markers stripped; `""` for a Note with no
+/// line of its own yet (spec: "a note's display title derives from its first line").
+pub fn derive_title(source: &str) -> String {
+    let split = split_source(source);
+    if let Some(raw) = split.frontmatter {
+        if let Some(title) = indexed_keys(raw).0 {
+            return title;
+        }
+    }
+    for line in split.body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        return line.trim_start_matches('#').trim().to_string();
+    }
+    String::new()
+}
+
+/// The frontmatter `tags` key's strings, as the Palette and All Notes search them; a Note
+/// without tags has none.
+pub fn frontmatter_tags(source: &str) -> Vec<String> {
+    split_source(source)
+        .frontmatter
+        .map_or_else(Vec::new, |raw| indexed_keys(raw).1)
+}
+
+/// Reads the two app-indexed keys out of raw frontmatter text (delimiters included): `title`
+/// as a plain scalar, `tags` as a list of strings — `[a, b]` inline or one `- item` per line.
+/// No other key is interpreted, and no value beyond those shapes: everything else is the
+/// user's property, untouched (spec, "Frontmatter").
+fn indexed_keys(raw: &str) -> (Option<String>, Vec<String>) {
+    let mut title = None;
+    let mut tags = Vec::new();
+    let mut in_tags = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        // A list item may itself hold a colon; only a bare `key:` line starts a key.
+        let key_line = trimmed.split_once(':').filter(|(key, _)| !key.starts_with('-'));
+        if let Some((key, value)) = key_line {
+            let value = value.trim();
+            match key.trim() {
+                "title" => {
+                    title = Some(strip_scalar(value)).filter(|t| !t.is_empty());
+                    in_tags = false;
+                }
+                "tags" => {
+                    tags = inline_list(value);
+                    in_tags = true;
+                }
+                _ => in_tags = false,
+            }
+        } else if in_tags {
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                let item = strip_scalar(item.trim());
+                if !item.is_empty() {
+                    tags.push(item);
+                }
+            } else if !trimmed.is_empty() {
+                in_tags = false;
+            }
+        }
+    }
+    (title, tags)
+}
+
+/// A YAML scalar as a string: surrounding quotes stripped, nothing else interpreted.
+fn strip_scalar(value: &str) -> String {
+    let v = value.trim();
+    for quote in ['"', '\''] {
+        if let Some(inner) = v.strip_prefix(quote).and_then(|v| v.strip_suffix(quote)) {
+            return inner.trim().to_string();
+        }
+    }
+    v.to_string()
+}
+
+/// An inline YAML list `[a, b]` as strings; anything else is no list.
+fn inline_list(value: &str) -> Vec<String> {
+    let Some(inner) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) else {
+        return Vec::new();
+    };
+    inner.split(',').map(strip_scalar).filter(|t| !t.is_empty()).collect()
+}
