@@ -11,9 +11,13 @@
 //! top-level blocks with stable keys; every block renders formatted through rune-kit's
 //! memoized `Markdown` except the one holding the cursor, which shows its raw markdown source
 //! in an editor. Enter at a block's end starts a new block (an unclosed code fence or a table
-//! still taking pipe rows keeps breaking lines instead); the arrows cross block boundaries at
-//! the note's edges; clicking a rendered block puts the cursor in it, at the end of the source
-//! line nearest the click.
+//! still taking pipe rows keeps breaking lines instead); Backspace at a block's start merges
+//! it with the block above — an empty block just goes away — so a construct's source edits
+//! freely and no byte of it is ever lost; the arrows cross block boundaries at the note's
+//! edges; clicking a rendered block puts the cursor in it, at the source byte nearest the
+//! click. Block-level operations (split, merge, delete) undo and redo at the app level,
+//! whole-note snapshots over the block model, with the focused block's own typing undoing
+//! first through the editor's history.
 //!
 //! Tests drive this same app headlessly through Rune's in-test `Runtime`, no display needed
 //! (spec, "Testing Decisions"): assertions read what is on screen and what is in the store,
@@ -43,6 +47,7 @@ const STATUS_LINE_HEIGHT: f32 = 28.0;
 const KEYMAP: &[(&str, &str)] = &[
     ("Ctrl+P", "open the Palette"),
     ("Ctrl+S", "save the note now"),
+    ("Ctrl+Z", "undo the last edit"),
     ("?", "toggle this keymap"),
     ("Esc", "close the Palette or this overlay"),
 ];
@@ -53,6 +58,21 @@ const AUTOSAVE_DEBOUNCE: f64 = 0.5;
 
 /// How many hits the Palette lists at once.
 const PALETTE_LIMIT: usize = 8;
+
+/// How many whole-note snapshots the app-level undo stack keeps — the same bound the focused
+/// block's own editor history keeps, so neither side of undo grows without end.
+const UNDO_STEPS: usize = 128;
+
+/// One whole-note state as a block-level operation left it: the blocks, the one that held
+/// the cursor, and the caret's byte in it. What undo puts back and redo takes again (the
+/// ticket's undo box): the operation is structural, so the step is the whole block model,
+/// never the focused editor's own text alone.
+#[derive(Clone)]
+struct Snapshot {
+    blocks: Vec<Block>,
+    focused: usize,
+    caret: usize,
+}
 
 /// The blank line every block keeps after it when Enter starts a new one: the separator inline
 /// render's blocks are written with (canonically one, whatever blank run the note had).
@@ -89,6 +109,12 @@ struct State {
     palette: Option<Palette>,
     /// The `?` keymap overlay while open.
     overlay: bool,
+    /// Whole-note snapshots the block-level operations (split, merge, delete) left behind,
+    /// one per operation, undone and redone at the app level.
+    undo: Vec<Snapshot>,
+    /// The states undo took away, put back by redo — cleared by any text edit, as an
+    /// editor's redo is.
+    redo: Vec<Snapshot>,
 }
 
 /// The fuzzy finder while open: the query being typed and the hits it ranks, with the
@@ -130,6 +156,8 @@ impl State {
             dirty_since: None,
             palette: None,
             overlay: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
         }
     }
 
@@ -150,14 +178,68 @@ impl State {
     fn focus_block(&mut self, i: usize, caret: usize) {
         self.sync_focused();
         self.focused = i;
-        let mut edit = TextEdit::new(self.blocks[i].content.clone());
+        self.mount_focused(caret);
+    }
+
+    /// Mounts the raw-source editor on the focused block, its caret at byte `caret`. The
+    /// editor's own undo history starts empty here — block-level history lives in
+    /// [`State::undo`], and in-block history belongs to the block's editing session.
+    fn mount_focused(&mut self, caret: usize) {
+        let mut edit = TextEdit::new(self.blocks[self.focused].content.clone());
         edit.focused = true;
         edit.set_caret(caret);
         self.edit = edit;
     }
 
+    /// The note's state as one undoable step: every block, the focused one, and its caret.
+    fn snapshot(&mut self) -> Snapshot {
+        self.sync_focused();
+        Snapshot { blocks: self.blocks.clone(), focused: self.focused, caret: self.edit.focus }
+    }
+
+    /// Records the state a block-level operation is about to leave behind, and clears
+    /// whatever undo had ready to redo — a new step in the timeline, as an editor's is.
+    fn push_undo(&mut self) {
+        let snap = self.snapshot();
+        self.undo.push(snap);
+        self.redo.clear();
+        while self.undo.len() > UNDO_STEPS {
+            self.undo.remove(0);
+        }
+    }
+
+    /// Puts a snapshot back: its blocks, its focused block and its caret. The editor mounts
+    /// fresh, so the buffer is ahead of the store until autosave writes it.
+    fn restore(&mut self, snap: Snapshot) {
+        self.blocks = snap.blocks;
+        self.focused = snap.focused;
+        self.mount_focused(snap.caret);
+        self.dirty = true;
+    }
+
+    /// Undoes the last block-level operation (split, merge, delete) — whole note, whole
+    /// blocks. `false` when none is left, so the caller can hand the chord to the focused
+    /// block's own editor history instead.
+    fn undo_block_op(&mut self) -> bool {
+        let Some(snap) = self.undo.pop() else { return false };
+        let current = self.snapshot();
+        self.restore(snap);
+        self.redo.push(current);
+        true
+    }
+
+    /// Redoes the block-level operation undo last took away. `false` when none is left.
+    fn redo_block_op(&mut self) -> bool {
+        let Some(snap) = self.redo.pop() else { return false };
+        let current = self.snapshot();
+        self.restore(snap);
+        self.undo.push(current);
+        true
+    }
+
     /// Loads a note's source into the surface: the source splits into blocks, the cursor lands
-    /// at the start of the first.
+    /// at the start of the first. Another note's history never follows it in — both sides of
+    /// the app-level undo stack start empty for the note now open.
     fn load_source(&mut self, source: &str) {
         let mut blocks = split_blocks(source);
         if blocks.is_empty() {
@@ -165,10 +247,9 @@ impl State {
         }
         self.blocks = blocks;
         self.focused = 0;
-        let mut edit = TextEdit::new(self.blocks[0].content.clone());
-        edit.focused = true;
-        edit.set_caret(0);
-        self.edit = edit;
+        self.mount_focused(0);
+        self.undo.clear();
+        self.redo.clear();
     }
 
     /// Whether Enter at the focused block's end keeps breaking lines inside it: an unclosed
@@ -206,8 +287,10 @@ impl State {
             return;
         }
         // A new block: the one it leaves keeps a blank line after it, the new one takes the
-        // separator that used to follow and the cursor.
+        // separator that used to follow and the cursor. The split is a block-level operation,
+        // so the state it leaves behind is one undoable step (the ticket's undo box).
         self.sync_focused();
+        self.push_undo();
         let tail = std::mem::replace(&mut self.blocks[self.focused].tail, BLOCK_SEPARATOR.to_owned());
         self.blocks
             .insert(self.focused + 1, Block { content: String::new(), tail });
@@ -215,6 +298,43 @@ impl State {
         let mut edit = TextEdit::new(String::new());
         edit.focused = true;
         self.edit = edit;
+        self.dirty = true;
+    }
+
+    /// Backspace at the focused block's first byte: an empty block goes away — the cursor
+    /// lands at the end of the block above, the blank run it held is deleted — and anything
+    /// else merges with the block above, the separator between them kept in the joined
+    /// source, so no byte of either block is lost (the ticket's merge). The merged source is
+    /// one block until the note is opened again, and re-splitting it takes the constructs
+    /// apart byte-exactly — tabula-core's construct-mixture suite proves that half.
+    fn merge_with_block_above(&mut self) {
+        let i = self.focused;
+        let current = self.blocks[i].content.clone();
+        self.push_undo();
+        if current.is_empty() {
+            // An empty block between content: deleting it drops the blank run it held.
+            self.blocks.remove(i);
+            self.focused = i - 1;
+            let end = self.blocks[i - 1].content.len();
+            self.mount_focused(end);
+        } else if self.blocks[i - 1].content.is_empty() {
+            // The block above is the empty one: it goes away instead, the cursor stays put.
+            self.blocks.remove(i - 1);
+            self.focused = i - 1;
+            self.mount_focused(0);
+        } else {
+            // Two constructs join into one block's source, separator and all; the cursor
+            // stays at the same text it was sitting before, now inside the joined source.
+            let mut joined = self.blocks[i - 1].content.clone();
+            joined.push_str(&self.blocks[i - 1].tail);
+            let at = joined.len();
+            joined.push_str(&current);
+            self.blocks[i - 1].content = joined;
+            self.blocks[i - 1].tail = std::mem::take(&mut self.blocks[i].tail);
+            self.blocks.remove(i);
+            self.focused = i - 1;
+            self.mount_focused(at);
+        }
         self.dirty = true;
     }
 
@@ -368,8 +488,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 block = block.child(block_editor(s, &t));
             } else {
                 block = block
-                    // Clicking a rendered block puts the cursor in it (the ticket): the press
-                    // lands at the source line nearest the click's height.
+                    // Clicking a rendered block puts the cursor in it (the ticket): the
+                    // click's height picks the source line, its width the byte inside it — a
+                    // rendered line has no byte map of its own, so the byte is the line's
+                    // character cell the click's fraction across the block lands in.
                     .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| {
                         if d.phase != Phase::Down {
                             return;
@@ -377,11 +499,18 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                         let content = &s.blocks[i].content;
                         let lines = content.lines().count().max(1);
                         let line = (((d.y / d.h.max(1.0)) * lines as f32).floor() as usize).min(lines - 1);
-                        let mut caret = content.len();
                         let mut at = 0;
+                        let mut caret = content.len();
                         for (k, l) in content.lines().enumerate() {
                             if k == line {
-                                caret = at + l.len();
+                                let cells = l.chars().count().max(1);
+                                let frac = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+                                let cell = (frac * cells as f32).round() as usize;
+                                let byte = l
+                                    .char_indices()
+                                    .nth(cell.min(cells))
+                                    .map_or(l.len(), |(b, _)| b);
+                                caret = at + byte;
                                 break;
                             }
                             at += l.len() + 1;
@@ -437,11 +566,13 @@ fn block_editor(s: &State, t: &tok::Theme) -> El {
         // block's own line. A field without `on_submit` would hand Return to the window's
         // default button instead.
         .on_submit(|s: &mut State, _| s.enter())
-        // Every edit — typing, IME, undo, redo — leaves the buffer ahead of the store, and the
-        // focused block's content is the editor's text.
+        // Every edit — typing, IME, undo, redo — leaves the buffer ahead of the store, the
+        // focused block's content is the editor's text, and whatever a block-level undo had
+        // ready to redo is no longer where the note is headed.
         .on_input_change(|s: &mut State, _| {
             s.sync_focused();
             s.dirty = true;
+            s.redo.clear();
         })
         .on_input_key(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| {
             // `?` is the keymap's one plain key (spec, "Keymap"): it opens the keymap overlay
@@ -451,6 +582,33 @@ fn block_editor(s: &State, t: &tok::Theme) -> El {
                     s.open_overlay();
                     return true;
                 }
+            }
+            // Ctrl+Z and Ctrl+Y cross the boundary the focused block's own undo cannot: its
+            // history undoes the block's typing first, and once it is empty the block-level
+            // operations — split, merge, delete — are what the chord takes next, whole-note
+            // snapshots undone and redone at the app level (the ticket's undo box).
+            if ev.key == Key::Command('z') || ev.key == Key::Command('y') {
+                let (undo_steps, redo_steps) = s.edit.history_len();
+                let redo = ev.mods.shift || ev.key == Key::Command('y');
+                if redo {
+                    if redo_steps == 0 && s.redo_block_op() {
+                        return true;
+                    }
+                } else if undo_steps == 0 && s.undo_block_op() {
+                    return true;
+                }
+                return false;
+            }
+            // Backspace at a block's first byte reaches over the block boundary: an empty
+            // block goes away, anything else merges with the block above, and no byte of
+            // either is lost. A selection keeps Backspace for its own deletion.
+            if ev.key == Key::Backspace
+                && s.edit.anchor == s.edit.focus
+                && s.edit.focus == 0
+                && s.focused > 0
+            {
+                s.merge_with_block_above();
+                return true;
             }
             // The arrows cross block boundaries at the note's edges: Up out of a block's first
             // line lands at the end of the block above, Down out of its last line at the start
@@ -800,6 +958,31 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     ("keymap", |s| {
         s.load_source("# wax tablets\n\nwipe, write, wipe.\n");
         s.open_overlay();
+    }),
+    // Ticket 05's edit-anywhere surfaces: the cursor mid-note inside each heavy construct.
+    ("midnote-table", |s| {
+        // The GFM table's raw source under the cursor, mid-note.
+        s.load_source(MIXED_NOTE);
+        s.focus_block(3, 0);
+    }),
+    ("midnote-fence", |s| {
+        // The code fence's raw source under the cursor, mid-note.
+        s.load_source(MIXED_NOTE);
+        s.focus_block(4, 0);
+    }),
+    ("midnote-merged", |s| {
+        // What Backspace at the task list's first byte leaves: the paragraph above and the
+        // list merged into one block's source, two constructs under one cursor.
+        s.load_source(MIXED_NOTE);
+        s.focus_block(2, 0);
+        s.merge_with_block_above();
+    }),
+    ("midnote-empty", |s| {
+        // An empty block between content, holding the cursor: the blank seam inline render
+        // edits inside.
+        s.load_source("para one\n\npara two\n");
+        s.blocks.insert(1, Block { content: String::new(), tail: "\n\n".into() });
+        s.focus_block(1, 0);
     }),
 ];
 
@@ -1285,11 +1468,14 @@ mod tests {
         assert_eq!(element(&rt, "note-edit").edit_range, Some([0, 0]));
     }
 
-    /// Clicking a rendered block puts the cursor in it, at the end of the source line nearest
-    /// the click (the ticket's click box; the click's height is what 04 maps).
+    /// Clicking a rendered block puts the cursor in it, at the source byte nearest the
+    /// click: its height picks the source line, its width the byte inside it (the ticket's
+    /// full click-to-byte mapping, 05's ground). The left edge of a line is its first byte,
+    /// the right edge its last, a click between lands between.
     #[test]
-    fn clicking_a_rendered_block_focuses_it_at_the_nearest_position() {
+    fn clicking_a_rendered_block_focuses_it_at_the_nearest_byte() {
         let mut rt = rt_over(&TempDir::new().unwrap());
+        let fence_source = "```\nline one\nline two\nline three";
 
         // A note whose second block is a four-line code fence, then leave it: it renders
         // formatted, and the click lands in its lower lines.
@@ -1313,22 +1499,42 @@ mod tests {
         assert_eq!(note_text(&rt), "intro", "the click put the cursor in the paragraph block");
         settle(&mut rt); // the fence block's mount height settles before the click is placed
 
+        // The block's bottom-right corner: the last source line, at its very end.
         let [x, y, w, h] = rt.presented("block-1").expect("the rendered fence is presented").0;
-        rt.pointer_down(x + w / 2.0, y + h * 0.8);
-        rt.pointer_up(x + w / 2.0, y + h * 0.8);
+        rt.pointer_down(x + w * 0.98, y + h * 0.8);
+        rt.pointer_up(x + w * 0.98, y + h * 0.8);
         rt.frame(1.0 / 60.0);
-
-        let source = "```\nline one\nline two\nline three";
-        assert_eq!(note_text(&rt), source, "the click put the cursor in the fence block");
+        assert_eq!(note_text(&rt), fence_source, "the click put the cursor in the fence block");
         assert_eq!(
             element(&rt, "note-edit").edit_range,
-            Some([source.len(), source.len()]),
-            "at the end of the source line nearest the click"
+            Some([fence_source.len(), fence_source.len()]),
+            "the block's right edge is the clicked line's end"
         );
-
-        // And the cursor is live there: typing lands in that line of the raw source.
         type_keys(&mut rt, "!");
         assert_eq!(note_text(&rt), "```\nline one\nline two\nline three!", "typing continues the clicked line");
+        press(&mut rt, Key::Backspace);
+
+        // The two edges and a quarter of the way in: each click leaves the block first (a
+        // focused block's editor takes its own clicks), then lands back in it.
+        for (frac, what) in [(0.02, "the block's left edge is the clicked line's first byte"), (0.98, "the block's right edge is the clicked line's end"), (0.25, "a left-quarter click lands in the line's nearer half")] {
+            let (px, py) = rt.find("block-0").expect("the rendered paragraph is findable");
+            rt.pointer_down(px, py);
+            rt.pointer_up(px, py);
+            rt.frame(1.0 / 60.0);
+            settle(&mut rt); // the fence block re-renders before the click is placed
+
+            let [x, y, w, h] = rt.presented("block-1").expect("the rendered fence is presented").0;
+            rt.pointer_down(x + w * frac, y + h * 0.8);
+            rt.pointer_up(x + w * frac, y + h * 0.8);
+            rt.frame(1.0 / 60.0);
+            let [caret, _] = element(&rt, "note-edit").edit_range.expect("the caret is placed");
+            let last_line = fence_source.rfind('\n').map(|at| at + 1).unwrap_or(0);
+            let line_end = fence_source.len();
+            assert!(caret >= last_line && caret <= line_end, "{what}, at byte {caret}");
+            if frac < 0.5 {
+                assert!(caret < (last_line + line_end) / 2, "{what}, at byte {caret}");
+            }
+        }
     }
 
     /// The mixed note typed through the Runtime: every construct the ticket names renders —
@@ -1391,5 +1597,357 @@ mod tests {
         assert!(rt.elements().into_iter().any(|e| e.role == "table"), "the GFM table renders");
         assert!(rt.elements().into_iter().any(|e| e.role == "code"), "the code fence renders");
         assert!(rt.elements().into_iter().any(|e| e.role == "blockquote"), "the quote renders");
+    }
+
+    /// The full app over a note whose source is already written — the same split the
+    /// Palette's open path takes, the cursor in the first block's raw source.
+    fn rt_over_source(dir: &TempDir, source: &str) -> Runtime<State> {
+        let store = Store::open(dir.path().join("notes.db")).unwrap();
+        let state = State::over(store, source);
+        let mut rt = Runtime::new(state, view, (640.0, 480.0), Env { system_dark: true, scale: 1.0 });
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        rt
+    }
+
+    /// Whether some element on screen has role `role` and shows text containing `part`.
+    fn shows_containing(rt: &Runtime<State>, role: &str, part: &str) -> bool {
+        rt.elements().into_iter().any(|e| e.role == role && e.text.as_deref().is_some_and(|t| t.contains(part)))
+    }
+
+    /// Clicking puts the cursor in any block of a note mid-flight — heading, task list, GFM
+    /// table, fenced code, quote, rule — each showing its raw source under the cursor while
+    /// the rest renders (the ticket's mid-note editing box).
+    #[test]
+    fn clicking_mid_note_puts_the_cursor_in_any_block() {
+        let mut rt = rt_over_source(&TempDir::new().unwrap(), MIXED_NOTE);
+        settle(&mut rt);
+
+        let sources = [
+            "# harbor lights",
+            "ships after dark keep their own weather.",
+            "- [ ] chart the pier\n- [x] warm the lantern",
+            "| port | notes |\n| ---- | ----- |\n| pier | lanterns |\n| quay | fog |",
+            "```rust\nfn main() {\n    println!(\"harbor\");\n}\n```",
+            "> the tide keeps its own list.",
+            "---",
+        ];
+        for (i, source) in sources.iter().enumerate() {
+            let (x, y) = rt.find(&format!("block-{i}")).unwrap_or_else(|| panic!("block {i} is findable"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(note_text(&rt), *source, "the click into block {i} put the cursor in it");
+        }
+    }
+
+    /// The arrows walk the whole note block by block: Down crosses every boundary (moving the
+    /// caret within multi-line blocks first), Up walks back the same way.
+    #[test]
+    fn the_arrows_walk_the_whole_note_block_by_block() {
+        let mut rt = rt_over_source(&TempDir::new().unwrap(), MIXED_NOTE);
+        assert_eq!(note_text(&rt), "# harbor lights", "the cursor starts in the first block");
+
+        for _ in 0..20 {
+            press(&mut rt, Key::Down);
+        }
+        assert_eq!(note_text(&rt), "---", "Down walks to the last block, the rule");
+
+        for _ in 0..20 {
+            press(&mut rt, Key::Up);
+        }
+        assert_eq!(note_text(&rt), "# harbor lights", "Up walks back to the first block");
+    }
+
+    /// Construct transitions preserve all text: a paragraph becomes a list when its source
+    /// gains a marker, a list becomes a paragraph when the marker is deleted — the same text
+    /// either way, only the construct reading it changed (the ticket).
+    #[test]
+    fn construct_transitions_preserve_all_text() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+
+        // A paragraph becomes a list: type the marker at its first byte.
+        type_keys(&mut rt, "plain words");
+        press(&mut rt, Key::Home);
+        type_keys(&mut rt, "- ");
+        assert_eq!(note_text(&rt), "- plain words", "the typed marker joined the source");
+        press(&mut rt, Key::End);
+        press(&mut rt, Key::Enter); // the list block renders; a new block takes the cursor
+        assert!(shows(&rt, "text", "plain words"), "the list item's text renders");
+        assert!(
+            rt.elements().into_iter().any(|e| e.role == "listitem"),
+            "the block renders as a list now, not a paragraph"
+        );
+
+        // The list becomes a paragraph again: delete the marker from the same source.
+        press(&mut rt, Key::Up); // back into the block, at its end
+        press(&mut rt, Key::Home);
+        press(&mut rt, Key::Delete);
+        press(&mut rt, Key::Delete);
+        assert_eq!(note_text(&rt), "plain words", "the deleted marker took nothing but itself");
+        press(&mut rt, Key::End);
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        assert!(shows(&rt, "text", "plain words"), "the same text renders as a paragraph");
+        assert!(
+            !rt.elements().into_iter().any(|e| e.role == "listitem"),
+            "no list is left on screen"
+        );
+    }
+
+    /// Backspace at a block's start merges it with the block above, separator and all — no
+    /// byte of either is lost — and the merged source is undoable and redoable (the ticket's
+    /// merge and undo boxes).
+    #[test]
+    fn backspace_at_a_blocks_start_merges_with_the_block_above() {
+        let dir = TempDir::new().unwrap();
+        let mut rt = rt_over(&dir);
+
+        type_keys(&mut rt, "alpha");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "beta");
+        press(&mut rt, Key::Home);
+        press(&mut rt, Key::Backspace);
+        assert_eq!(note_text(&rt), "alpha\n\nbeta", "the merge joined both sources, separator and all");
+        assert_eq!(
+            element(&rt, "note-edit").edit_range,
+            Some([7, 7]),
+            "the cursor stays at the byte it sat at, inside the joined source"
+        );
+        assert!(rt.find("block-1").is_none(), "the block below is gone from the model");
+
+        // The merged source is exactly what autosave writes.
+        rt.frame(AUTOSAVE_DEBOUNCE + 0.1);
+        let hits = Store::open(dir.path().join("notes.db"))
+            .unwrap()
+            .search("alpha", 10, unix_now())
+            .expect("search runs");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            Store::open(dir.path().join("notes.db")).unwrap().note_source(hits[0].id).unwrap(),
+            "alpha\n\nbeta"
+        );
+
+        // Undo puts the two blocks back; redo merges them again.
+        cmd(&mut rt, 'z');
+        assert_eq!(note_text(&rt), "beta", "undo restores the block below, cursor and all");
+        assert!(shows(&rt, "text", "alpha"), "the block above renders formatted again");
+        assert!(rt.find("block-1").is_some(), "both blocks are back");
+        rt.key(KeyEvent { key: Key::Command('z'), mods: Mods { shift: true, ..Mods::default() } });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(note_text(&rt), "alpha\n\nbeta", "redo merges them again");
+    }
+
+    /// Backspace on an empty block between content deletes it, cursor to the end of the block
+    /// above; the same backspace deletes an empty block *above*; undo and redo cover both
+    /// deletions (the ticket's edge cases and undo boxes).
+    #[test]
+    fn backspace_deletes_empty_blocks_and_undo_covers_it() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        type_keys(&mut rt, "before");
+        press(&mut rt, Key::Enter);
+        press(&mut rt, Key::Enter); // an empty block between content
+        type_keys(&mut rt, "after");
+        assert!(rt.find("block-1").is_some(), "the empty block sits between content");
+
+        // Into the empty block, and its blank run goes away.
+        press(&mut rt, Key::Up);
+        assert_eq!(note_text(&rt), "", "the cursor crossed into the empty block");
+        press(&mut rt, Key::Backspace);
+        assert_eq!(note_text(&rt), "before", "the empty block is gone, cursor at the block above's end");
+        assert_eq!(element(&rt, "note-edit").edit_range, Some([6, 6]));
+        assert!(rt.find("block-2").is_none(), "the block model lost the empty block");
+
+        // Undo restores it, redo deletes it again.
+        cmd(&mut rt, 'z');
+        assert_eq!(note_text(&rt), "", "undo restores the empty block, cursor in it");
+        assert!(rt.find("block-2").is_some(), "all three blocks are back");
+        cmd(&mut rt, 'y');
+        assert_eq!(note_text(&rt), "before", "Ctrl+Y redoes the deletion");
+
+        // The other side: an empty block above the cursor goes away too.
+        cmd(&mut rt, 'z'); // restore the empty block again
+        press(&mut rt, Key::Down); // into the block below it
+        assert_eq!(note_text(&rt), "after");
+        press(&mut rt, Key::Backspace);
+        assert_eq!(note_text(&rt), "after", "the empty block above went away, the cursor stayed put");
+        assert_eq!(element(&rt, "note-edit").edit_range, Some([0, 0]));
+    }
+
+    /// Undo and redo span block splits: typing in the new block undoes first (the editor's
+    /// own history), then the split itself — and redo, by Shift+Ctrl+Z or Ctrl+Y, takes the
+    /// split again without resurrecting the typing that was undone before it.
+    #[test]
+    fn undo_and_redo_span_block_splits() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        type_keys(&mut rt, "para one");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "para two");
+
+        cmd(&mut rt, 'z');
+        assert_eq!(note_text(&rt), "", "the new block's typing undoes first");
+        assert!(rt.find("block-1").is_some(), "the split itself is still there");
+
+        cmd(&mut rt, 'z');
+        assert_eq!(note_text(&rt), "para one", "the split undoes next, whole blocks");
+        assert!(rt.find("block-1").is_none(), "the note is one block again");
+
+        rt.key(KeyEvent { key: Key::Command('z'), mods: Mods { shift: true, ..Mods::default() } });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("block-1").is_some(), "redo takes the split again");
+        assert_eq!(note_text(&rt), "", "and the typing undone before it stays undone");
+
+        cmd(&mut rt, 'z'); // undo the split again, then redo it by the other chord
+        cmd(&mut rt, 'y');
+        assert!(rt.find("block-1").is_some(), "Ctrl+Y redoes the split too");
+    }
+
+    /// The empty note stays clean under block operations: Enter splits empty blocks without
+    /// losing anything, Backspace deletes them, undo walks the whole chain back and redo
+    /// forward (the ticket's edge cases and undo boxes).
+    #[test]
+    fn an_empty_note_stays_clean_under_block_operations() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+
+        press(&mut rt, Key::Enter);
+        press(&mut rt, Key::Enter);
+        assert!(rt.find("block-2").is_some(), "Enter on an empty note split two empty blocks");
+        press(&mut rt, Key::Backspace);
+        press(&mut rt, Key::Backspace);
+        assert_eq!(note_text(&rt), "", "the note is one empty block again");
+        assert!(rt.find("block-1").is_none());
+
+        cmd(&mut rt, 'z');
+        assert!(rt.find("block-1").is_some(), "undo restores the first empty block");
+        cmd(&mut rt, 'z');
+        assert!(rt.find("block-2").is_some(), "and then the second");
+        rt.key(KeyEvent { key: Key::Command('z'), mods: Mods { shift: true, ..Mods::default() } });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("block-2").is_none(), "redo deletes the second again");
+        assert_eq!(note_text(&rt), "", "and the note stays clean throughout");
+    }
+
+    /// A GFM table edits cleanly as raw source mid-note: the click puts the cursor in the
+    /// table block, the edit lands in its source, and leaving the block renders the table
+    /// with the edit while every surrounding construct keeps rendering (the ticket).
+    #[test]
+    fn a_table_edits_cleanly_as_source_without_breaking_the_render() {
+        let mut rt = rt_over_source(&TempDir::new().unwrap(), MIXED_NOTE);
+        settle(&mut rt);
+
+        // Click the table block's bottom-right: the last row's last byte.
+        let [x, y, w, h] = rt.presented("block-3").expect("the rendered table is presented").0;
+        rt.pointer_down(x + w * 0.98, y + h * 0.9);
+        rt.pointer_up(x + w * 0.98, y + h * 0.9);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            note_text(&rt),
+            "| port | notes |\n| ---- | ----- |\n| pier | lanterns |\n| quay | fog |",
+            "the table block holds its raw source under the cursor"
+        );
+
+        // The edit lands inside the last cell: a Left steps back over its closing pipe, and
+        // the typed word joins the cell the way a table's reader expects.
+        press(&mut rt, Key::Left);
+        type_keys(&mut rt, "tonight");
+        assert!(shows(&rt, "heading", "harbor lights"), "the heading above still renders");
+        assert!(rt.elements().into_iter().any(|e| e.role == "code"), "the fence below still renders");
+        assert!(shows(&rt, "text", "the tide keeps its own list."), "the quote below still renders");
+
+        // Leaving the block renders the table again, the edit in it.
+        let (hx, hy) = rt.find("block-0").expect("the heading is findable");
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        settle(&mut rt);
+        assert!(rt.elements().into_iter().any(|e| e.role == "table"), "the table renders again");
+        assert!(shows(&rt, "text", "fog tonight"), "the edited cell carries the edit");
+        assert!(shows(&rt, "text", "pier"), "and the untouched cells are as they were");
+    }
+
+    /// A fenced code block edits cleanly as raw source mid-note: the cursor lands on the
+    /// clicked code line, the edit lands in the source, and leaving the block renders the
+    /// fence with the edit while the surrounding constructs keep rendering (the ticket).
+    #[test]
+    fn a_fence_edits_cleanly_as_source_without_breaking_the_render() {
+        let mut rt = rt_over_source(&TempDir::new().unwrap(), MIXED_NOTE);
+        settle(&mut rt);
+
+        // Click the fence block's right side at the println line's height.
+        let [x, y, w, h] = rt.presented("block-4").expect("the rendered fence is presented").0;
+        rt.pointer_down(x + w * 0.98, y + h * 0.5);
+        rt.pointer_up(x + w * 0.98, y + h * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            note_text(&rt),
+            "```rust\nfn main() {\n    println!(\"harbor\");\n}\n```",
+            "the fence block holds its raw source under the cursor"
+        );
+
+        // The edit lands on the clicked code line, in the raw source.
+        type_keys(&mut rt, " // lit");
+        assert_eq!(
+            note_text(&rt),
+            "```rust\nfn main() {\n    println!(\"harbor\"); // lit\n}\n```"
+        );
+        assert!(rt.elements().into_iter().any(|e| e.role == "table"), "the table above still renders");
+        assert!(shows(&rt, "text", "the tide keeps its own list."), "the quote below still renders");
+
+        // Leaving the block renders the fence again, the edit in it.
+        let (hx, hy) = rt.find("block-0").expect("the heading is findable");
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        settle(&mut rt);
+        assert!(rt.elements().into_iter().any(|e| e.role == "code"), "the fence renders again");
+        assert!(shows_containing(&rt, "text", "// lit"), "the edited code line carries the edit");
+    }
+
+    /// The unclosed fence at the end of the file stays clean: the click puts the cursor in
+    /// its block, Enter keeps breaking lines while it is open, typing the closer closes it,
+    /// and the next Enter starts a new block — the note's source round-trips whole (the
+    /// ticket's edge cases).
+    #[test]
+    fn an_unclosed_fence_at_the_files_end_edits_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let mut rt = rt_over_source(&dir, "para\n\n```rust\ncode\n");
+        settle(&mut rt);
+
+        // Click into the open fence: its block runs to the file's end, trailing newline and
+        // all, and Enter keeps breaking lines because the fence is still taking code.
+        let (_, fy) = rt.find("block-1").expect("the open fence's block is findable");
+        rt.pointer_down(320.0, fy);
+        rt.pointer_up(320.0, fy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(note_text(&rt), "```rust\ncode\n", "the unclosed fence holds everything past it");
+        press(&mut rt, Key::End);
+        press(&mut rt, Key::Enter);
+        assert_eq!(note_text(&rt), "```rust\ncode\n\n", "Enter inside an open fence breaks its line");
+
+        // Typing the closer closes it — on its own line, since the block's own last byte is
+        // the newline the open fence swallowed. Down then reaches the block's true end, and
+        // Enter starts a new block instead of breaking the line.
+        type_keys(&mut rt, "```");
+        assert!(note_text(&rt).ends_with("\n```\n"), "the closer sits on its own line");
+        press(&mut rt, Key::Down);
+        press(&mut rt, Key::End);
+        press(&mut rt, Key::Enter);
+        assert_eq!(note_text(&rt), "", "the fence closed: Enter starts a new block");
+        assert!(rt.find("block-2").is_some(), "the new block exists after the fence");
+        assert!(rt.elements().into_iter().any(|e| e.role == "code"), "the closed fence renders");
+
+        // And the whole edited source round-trips through the store.
+        rt.frame(AUTOSAVE_DEBOUNCE + 0.1);
+        let hits = Store::open(dir.path().join("notes.db"))
+            .unwrap()
+            .search("code", 10, unix_now())
+            .expect("search runs");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            Store::open(dir.path().join("notes.db")).unwrap().note_source(hits[0].id).unwrap(),
+            "para\n\n```rust\ncode\n```\n\n\n",
+            "the unclosed fence's whole session round-trips byte for byte"
+        );
     }
 }
