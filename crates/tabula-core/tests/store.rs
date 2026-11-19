@@ -154,3 +154,91 @@ fn an_updated_note_is_searched_by_its_new_text_not_its_old() {
     );
     assert_eq!(store.search("rewritten", 10, NOW).expect("search runs")[0].id, id);
 }
+
+/// The All Notes list's unfiltered rows: every note, most recently updated first — an update
+/// moves its note back to the top (ticket 07).
+#[test]
+fn list_notes_orders_most_recently_updated_first() {
+    let (_dir, store) = harness();
+    store.save_note("# oldest\n", NOW - 2.0 * 86_400.0).expect("the note saves");
+    let moved = store.save_note("# middle\n", NOW - 86_400.0).expect("the note saves");
+    store.save_note("# newest\n", NOW).expect("the note saves");
+    store.update_note(moved, "# middle rewritten\n", NOW).expect("the update writes");
+
+    let titles: Vec<String> = store
+        .list_notes()
+        .expect("the list reads")
+        .into_iter()
+        .map(|note| note.title)
+        .collect();
+    assert_eq!(
+        titles,
+        ["middle rewritten", "newest", "oldest"],
+        "an update makes its note the most recent one again"
+    );
+}
+
+/// One All Notes row carries everything the row shows: title, tags, the clock it was last
+/// updated, and a snippet of its prose past the title (ticket 07).
+#[test]
+fn one_listed_note_carries_title_tags_clock_and_snippet() {
+    let (_dir, store) = harness();
+    store
+        .save_note(
+            "---\ntitle: wax\ntags: [capture, quick]\n---\n\nwipe, write, wipe\n",
+            NOW - 90.0,
+        )
+        .expect("the note saves");
+
+    let listed = store.list_notes().expect("the list reads");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].title, "wax");
+    assert_eq!(listed[0].tags, "capture quick");
+    assert_eq!(listed[0].updated_at, NOW - 90.0);
+    assert_eq!(listed[0].snippet, "wipe, write, wipe");
+    assert!(
+        store.note_source(listed[0].id).is_ok(),
+        "the row's id opens its note"
+    );
+}
+
+/// The All Notes filter narrows by title, body and tag through the same FTS the Palette
+/// searches, and an empty filter matches nothing — the unfiltered list is `list_notes`
+/// (ticket 07).
+#[test]
+fn the_all_notes_filter_narrows_by_title_body_and_tag() {
+    let (_dir, store) = harness();
+    store
+        .save_note("---\ntitle: wax tablets\ntags: [capture]\n---\n\nwipe, write, wipe\n", NOW)
+        .expect("the note saves");
+    store.save_note("# harbor lights\n\nships after dark\n", NOW - 60.0).expect("the note saves");
+
+    let matches = |query: &str| -> Vec<String> {
+        store
+            .filter_notes(query, 10, NOW)
+            .expect("the filter runs")
+            .into_iter()
+            .map(|note| note.title)
+            .collect()
+    };
+    assert_eq!(matches("wax"), ["wax tablets"], "by title");
+    assert_eq!(matches("wipe"), ["wax tablets"], "by body");
+    assert_eq!(matches("capture"), ["wax tablets"], "by tag");
+    assert!(
+        store.filter_notes("", 10, NOW).expect("the filter runs").is_empty(),
+        "an empty filter matches nothing — the unfiltered list is list_notes"
+    );
+    let filtered = store.filter_notes("wipe", 10, NOW).expect("the filter runs");
+    assert_eq!(filtered[0].snippet, "wipe, write, wipe", "a filtered row carries its snippet too");
+    assert_eq!(filtered[0].updated_at, NOW, "and the clock it was last updated");
+}
+
+/// The All Notes filter respects its limit, like the Palette's search does.
+#[test]
+fn the_all_notes_filter_respects_the_limit() {
+    let (_dir, store) = harness();
+    for i in 0..5 {
+        store.save_note(&format!("thought number {i}\n"), NOW + i as f64).expect("the note saves");
+    }
+    assert_eq!(store.filter_notes("thought", 3, NOW).expect("the filter runs").len(), 3);
+}

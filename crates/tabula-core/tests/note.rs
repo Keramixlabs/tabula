@@ -1,7 +1,7 @@
 //! The Note model's own behavior: frontmatter splitting, title derivation and tag indexing,
 //! all as a plain library (spec, "Testing Decisions").
 
-use tabula_core::{derive_title, frontmatter_tags, split_source};
+use tabula_core::{derive_title, frontmatter_tags, relative_date, snippet, split_source};
 
 #[test]
 fn a_note_with_frontmatter_splits_into_block_and_body_verbatim() {
@@ -84,4 +84,48 @@ fn tags_under_another_list_belonging_to_a_different_key_are_not_read() {
     let source = "---\nrelated:\n  - wax\n  - harbor\ntitle: wax\n---\n\nbody\n";
     assert!(frontmatter_tags(source).is_empty(), "the reader only follows the tags key's own list");
     assert_eq!(derive_title(source), "wax");
+}
+
+#[test]
+fn a_snippet_is_the_first_prose_past_the_titles_own_line() {
+    // A body-titled Note: the first line is the title's own, so the snippet starts past it.
+    assert_eq!(snippet("# wax tablets\n\nwipe, write, wipe."), "wipe, write, wipe.");
+    // A frontmatter-titled Note: the body's first line is already past the title.
+    assert_eq!(snippet("---\ntitle: wax\n---\n\nfirst prose line\n"), "first prose line");
+    // Heading markers strip off a snippet line, as they do off a title.
+    assert_eq!(snippet("# t\n\n## sub heading"), "sub heading");
+    // Blank lines between never reach the snippet, whatever the title's source.
+    assert_eq!(snippet("\n\n# t\n\n\nprose past a blank run"), "prose past a blank run");
+}
+
+#[test]
+fn a_note_with_nothing_past_its_title_has_no_snippet() {
+    assert_eq!(snippet(""), "");
+    assert_eq!(snippet("# only a title"), "");
+    assert_eq!(snippet("---\ntitle: wax\n---\n"), "");
+}
+
+#[test]
+fn a_long_snippet_line_cuts_at_its_last_whole_character() {
+    let long = format!("# t\n\n{}", "x".repeat(200));
+    let shown = snippet(&long);
+    assert_eq!(shown.chars().count(), 121, "120 characters and the ellipsis");
+    assert!(shown.ends_with('\u{2026}'));
+    assert!(shown.trim_end_matches('\u{2026}').chars().all(|c| c == 'x'));
+    // A line inside the limit keeps every character, ellipsis or not.
+    assert_eq!(snippet(&format!("# t\n\n{}", "x".repeat(120))), "x".repeat(120));
+}
+
+#[test]
+fn relative_dates_label_the_recent_past() {
+    assert_eq!(relative_date(0.0), "just now");
+    assert_eq!(relative_date(59.9), "just now");
+    assert_eq!(relative_date(60.0), "1 min ago");
+    assert_eq!(relative_date(90.0), "1 min ago");
+    assert_eq!(relative_date(59.0 * 60.0), "59 min ago");
+    assert_eq!(relative_date(3_600.0), "1 h ago");
+    assert_eq!(relative_date(7.5 * 3_600.0), "7 h ago");
+    assert_eq!(relative_date(2.5 * 86_400.0), "2 d ago");
+    // A clock that reads before the Note's own stamp (skew) is the present, never the future.
+    assert_eq!(relative_date(-5.0), "just now");
 }

@@ -87,6 +87,45 @@ pub fn frontmatter_tags(source: &str) -> Vec<String> {
         .map_or_else(Vec::new, |raw| indexed_keys(raw).1)
 }
 
+/// How many characters a Note's snippet (the All Notes row's excerpt) runs to before its
+/// ellipsis.
+const SNIPPET_MAX: usize = 120;
+
+/// A Note's snippet as the All Notes list shows it (spec: "each row showing title, date,
+/// snippet and tags"): the first line of prose past the title's own line — the frontmatter's
+/// `title` when the Note has one, else the body's first line — with heading markers stripped,
+/// at most [`SNIPPET_MAX`] characters and an ellipsis past that. `""` for a Note with nothing
+/// written past its title.
+pub fn snippet(source: &str) -> String {
+    let split = split_source(source);
+    let titled_in_frontmatter =
+        split.frontmatter.is_some_and(|raw| indexed_keys(raw).0.is_some());
+    let mut lines = split.body.lines().filter(|line| !line.trim().is_empty());
+    if !titled_in_frontmatter {
+        // The body's first line is the title's own (derive_title reads it there).
+        lines.next();
+    }
+    let Some(line) = lines.next() else { return String::new() };
+    let text = line.trim().trim_start_matches('#').trim();
+    if text.chars().count() <= SNIPPET_MAX {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(SNIPPET_MAX).collect();
+    format!("{cut}\u{2026}")
+}
+
+/// A Note's age as a relative date (spec: "title, date, snippet and tags" — the GLOSSARY's
+/// "recent first" made readable): "just now" under a minute, then minutes, hours, days. A
+/// clock that reads before the Note's own stamp (skew) is the present, never the future.
+pub fn relative_date(age_seconds: f64) -> String {
+    match age_seconds.max(0.0) as u64 {
+        0..=59 => "just now".to_owned(),
+        secs if secs < 3_600 => format!("{} min ago", secs / 60),
+        secs if secs < 86_400 => format!("{} h ago", secs / 3_600),
+        secs => format!("{} d ago", secs / 86_400),
+    }
+}
+
 /// Reads the two app-indexed keys out of raw frontmatter text (delimiters included): `title`
 /// as a plain scalar, `tags` as a list of strings — `[a, b]` inline or one `- item` per line.
 /// No other key is interpreted, and no value beyond those shapes: everything else is the
