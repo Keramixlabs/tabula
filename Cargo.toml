@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/tabula", "crates/tabula-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+tempfile = "3"
+
+[patch.crates-io]
+# Rune's own workspace patches these crates with vendored, patched copies; a downstream
+# app must pin every one of them at the same revision as Rune itself (crates/rune/README.md,
+# "Pin Rune to a `dev` revision"). Patching `winit` without `sctk-adwaita` doesn't compile:
+# Rune's winit calls `AdwaitaFrame::content_corner_radius`, which only the vendored frame has.
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "f54cbcfa84d995d339c243a579218f5062c940b5" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "f54cbcfa84d995d339c243a579218f5062c940b5" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "f54cbcfa84d995d339c243a579218f5062c940b5" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "f54cbcfa84d995d339c243a579218f5062c940b5" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "f54cbcfa84d995d339c243a579218f5062c940b5" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "f54cbcfa84d995d339c243a579218f5062c940b5" }

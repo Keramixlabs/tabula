@@ -1,0 +1,14 @@
+[package]
+name = "tabula-core"
+description = "tabula's note model and SQLite store: pure Rust, no UI dependency (spec, \"Two crates\")"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# ADR-0001: one SQLite database file is the single note store. `bundled` compiles SQLite in,
+# so the app has no external runtime dependency; FTS5 arrives with the Palette (ticket 02).
+rusqlite = { version = "0.38", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

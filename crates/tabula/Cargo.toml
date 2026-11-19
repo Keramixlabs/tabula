@@ -1,0 +1,10 @@
+[package]
+name = "tabula"
+description = "A chromeless, Wayland-native note taker built on Rune"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "f54cbcfa84d995d339c243a579218f5062c940b5", features = ["tooling"] }
+tabula-core = { path = "../tabula-core" }
