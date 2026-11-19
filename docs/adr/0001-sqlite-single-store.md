@@ -1,0 +1,3 @@
+# 0001 — SQLite as the single note store
+
+All notes — markdown body, YAML frontmatter, and app metadata — live in one SQLite database file. There is no per-note file on disk, ever. We chose a single opaque store over the conventional "folder of markdown files" because the app's promises are: no dangling files scattered around the filesystem, and a complete backup is one copyable file. The costs we accept: no plain-text git-diffability of the corpus, and file interop must be explicit — via File mode (passthrough editing of a real file) and markdown/PDF export — rather than free. Search runs on SQLite FTS5 inside the same file, and encryption (when it lands) applies to the whole file at once.
