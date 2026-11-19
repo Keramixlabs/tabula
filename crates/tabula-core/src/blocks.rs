@@ -51,6 +51,68 @@ pub fn merge_blocks(blocks: &[Block]) -> String {
     source
 }
 
+/// One heading of a Note's source, as the Outline pane (GLOSSARY) lists it: the ATX level
+/// and the heading's text, markers and closing sequence stripped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Heading {
+    /// The heading's level: 1 through 6, the count of `#` that opened it.
+    pub level: u8,
+    /// The heading's text: what the `#` run and the line's closing `#` run left.
+    pub text: String,
+}
+
+/// The heading a block's source opens with, if it opens with one: an ATX heading — up to
+/// three spaces of indent, one to six `#`, then a space, a tab or the line's end — with the
+/// line's closing `#` sequence stripped. A heading is a construct of a block's own (the
+/// frontmatter block opens with a delimiter, a fence with its marker), so the first line is
+/// the whole question, and `#has-no-space`, a seven-`#` run or an indented code line never
+/// is one.
+pub fn heading(content: &str) -> Option<Heading> {
+    let first = content.lines().next()?;
+    let indent = first.len() - first.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let marked = &first[indent..];
+    let marks = marked.bytes().take_while(|&b| b == b'#').count();
+    if marks == 0 || marks > 6 {
+        return None;
+    }
+    let rest = &marked[marks..];
+    if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let text = strip_closing(rest.trim());
+    Some(Heading { level: marks as u8, text: text.to_owned() })
+}
+
+/// The open note's headings, as the Outline pane lists them: one per block that opens with
+/// a heading, in note order, each carrying its block's index — the pane's click target, where
+/// the cursor jumps to. A note without headings lists none.
+pub fn headings(blocks: &[Block]) -> Vec<(usize, Heading)> {
+    blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| heading(&b.content).map(|h| (i, h)))
+        .collect()
+}
+
+/// The heading text's closing sequence: a run of `#` at the line's end, preceded by a space
+/// or a tab, is the heading's own decoration and goes; anything else stays verbatim.
+fn strip_closing(text: &str) -> &str {
+    let trimmed = text.trim_end();
+    let cut = trimmed.trim_end_matches('#').len();
+    if cut == trimmed.len() {
+        return trimmed;
+    }
+    let before = &trimmed[..cut];
+    if before.ends_with([' ', '\t']) {
+        before.trim_end()
+    } else {
+        trimmed
+    }
+}
+
 /// Whether `source` ends inside an open fenced code block — an unclosed ``` or ~~~ fence. The
 /// editor's Enter keeps breaking lines while it does (the fence is still taking code).
 pub fn ends_in_open_fence(source: &str) -> bool {

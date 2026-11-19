@@ -10,6 +10,11 @@
 //! row showing its note's title, relative date, snippet and tags; Enter opens the chosen note
 //! in Focus mode, and Esc returns to the note exactly as it was.
 //!
+//! The **Outline pane** (`Ctrl+Shift+O`) — the one collapsible side surface — lists the open
+//! note's heading tree, each heading indented by its level; the heading containing the cursor
+//! is highlighted, and clicking one puts the cursor in that heading's block. Esc closes it
+//! along with the rest it closes, and the note gives the pane its side strip while it is open.
+//!
 //! The note surface is **inline render** (GLOSSARY, ADR-0002): the source splits into
 //! top-level blocks with stable keys; every block renders formatted through rune-kit's
 //! memoized `Markdown` except the one holding the cursor, which shows its raw markdown source
@@ -58,7 +63,7 @@ use rune::{AppSpec, Color, Cx, Drag, El, KeyEvent, Key, Phase, ScrollSpec, TextE
 use rune_kit::markdown::Markdown;
 use rune_kit::Kit;
 use tabula_core::file_mode;
-use tabula_core::{Block, ListedNote, NoteId, SearchHit, Store, derive_title, ends_in_open_fence, merge_blocks, relative_date, split_blocks};
+use tabula_core::{Block, ListedNote, NoteId, SearchHit, Store, derive_title, ends_in_open_fence, headings, merge_blocks, relative_date, split_blocks};
 
 mod theme;
 mod typography;
@@ -75,10 +80,11 @@ const STATUS_LINE_HEIGHT: f32 = 28.0;
 const KEYMAP: &[(&str, &str)] = &[
     ("Ctrl+P", "open the Palette"),
     ("Ctrl+O", "open the All Notes list"),
+    ("Ctrl+Shift+O", "toggle the Outline pane"),
     ("Ctrl+S", "save the note now"),
     ("Ctrl+Z", "undo the last edit"),
     ("?", "toggle this keymap"),
-    ("Esc", "close the Palette, the All Notes list or this overlay"),
+    ("Esc", "close the Palette, the All Notes list, the Outline pane or this overlay"),
 ];
 
 /// Seconds of typing stillness before autosave writes the note (spec, "Autosave": debounced
@@ -95,6 +101,14 @@ const ALL_NOTES_LIMIT: usize = 50;
 /// How many whole-note snapshots the app-level undo stack keeps — the same bound the focused
 /// block's own editor history keeps, so neither side of undo grows without end.
 const UNDO_STEPS: usize = 128;
+
+/// The Outline pane's (GLOSSARY) width: the fixed side strip the note gives up while the pane
+/// is open — the note's own measure logic answers whatever width is left (ticket 09).
+const OUTLINE_WIDTH: f32 = 220.0;
+
+/// How much deeper each heading level sits in the Outline pane than the one above it: the
+/// pane's whole indentation rhythm, one step per level.
+const OUTLINE_INDENT: f32 = 14.0;
 
 /// One whole-note state as a block-level operation left it: the blocks, the one that held
 /// the cursor, and the caret's byte in it. What undo puts back and redo takes again (the
@@ -144,6 +158,8 @@ struct State {
     all_notes: Option<AllNotes>,
     /// The `?` keymap overlay while open.
     overlay: bool,
+    /// The Outline pane (GLOSSARY) while open: `Ctrl+Shift+O` toggles it, Esc closes it.
+    outline: bool,
     /// Whole-note snapshots the block-level operations (split, merge, delete) left behind,
     /// one per operation, undone and redone at the app level.
     undo: Vec<Snapshot>,
@@ -211,6 +227,7 @@ impl State {
             palette: None,
             all_notes: None,
             overlay: false,
+            outline: false,
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -665,9 +682,10 @@ fn store_path() -> PathBuf {
 }
 
 /// Focus mode's whole view: the note's blocks (the focused one's raw-source editor among
-/// rendered ones), the status-line strip, and — while they are open — the Palette or the
-/// keymap overlay pinned over them. Every colour on every surface comes from the active
-/// theme's kit (ticket 08) — the view names tokens, never colours.
+/// rendered ones), the status-line strip, the Outline pane beside the note while it is open,
+/// and — while they are open — the Palette or the keymap overlay pinned over them. Every
+/// colour on every surface comes from the active theme's kit (ticket 08) — the view names
+/// tokens, never colours.
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let kit = theme::active().kit();
     if let Some(n) = &s.all_notes {
@@ -732,11 +750,13 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             block
         }));
 
+    // The note keeps whatever room the Outline pane leaves beside it: the pane is a fixed-width
+    // side strip, and closed the note takes the window whole — the measure answers whatever
+    // width is left (ticket 09's `.shrink()`).
     let note = col()
         .key("note")
-        .w_full()
         .grow(1.0)
-        .min_h(0.0)
+        .h_full()
         .fill(kit.c.bg_base)
         .scroll(ScrollSpec { stick_bottom: false })
         // The measure centres in whatever room the window gives (ticket 09): wide windows
@@ -745,12 +765,22 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 
     let status = status_line(s, &kit, &source);
 
+    // The body row is the one place the pane mounts: the note grows into whatever the pane
+    // leaves, and a closed pane leaves the window whole.
+    let body = row()
+        .key("focus-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(note)
+        .children(s.outline.then(|| outline_pane(s, &kit)));
+
     let mut focus = col()
         .key("focus-mode")
         .w_full()
         .h_full()
         .fill(kit.c.bg_base)
-        .child(note)
+        .child(body)
         .child(status);
     if let Some(p) = &s.palette {
         focus = focus.child(palette_overlay(p, &kit));
@@ -794,6 +824,13 @@ fn block_editor(s: &State, kit: &Kit) -> El {
                     s.open_overlay();
                     return true;
                 }
+            }
+            // Esc closes the Outline pane while it is open (spec, "Esc closes overlays"): the
+            // editor would otherwise take the key to blur, and the pane is the surface it
+            // should answer — the caret stays put, the pane goes away.
+            if ev.key == Key::Escape && s.outline {
+                s.outline = false;
+                return true;
             }
             // Ctrl+Z and Ctrl+Y cross the boundary the focused block's own undo cannot: its
             // history undoes the block's typing first, and once it is empty the block-level
@@ -916,6 +953,74 @@ fn status_line(s: &State, kit: &Kit, source: &str) -> El {
         .center_y()
         .child(left)
         .child(right)
+}
+
+/// The Outline pane (GLOSSARY): the open note's heading tree as a side strip — each heading
+/// indented one step per level, the one containing the cursor highlighted (the theme's hover
+/// state, the same fill the Palette's chosen hit carries), and a click on any of them putting
+/// the cursor in that heading's block. A note without headings keeps its quiet pane, never an
+/// empty hole; the pane follows the note live, heading by heading as it is written.
+fn outline_pane(s: &State, kit: &Kit) -> El {
+    let entries = headings(&s.blocks);
+    // The heading the cursor is in: the last one at or above the focused block. A cursor
+    // before the note's first heading is in no section, and highlights nothing.
+    let current = entries.iter().rposition(|(block, _)| *block <= s.focused);
+
+    let rows = entries.iter().enumerate().map(|(i, (block, h))| {
+        let (block, here) = (*block, current == Some(i));
+        el()
+            .key(format!("outline-row-{i}"))
+            .role("option")
+            .label(h.text.as_str())
+            .w_full()
+            // The level's indentation: one chosen step deeper than the level above.
+            .px(12.0 + OUTLINE_INDENT * (h.level - 1) as f32)
+            .py(4.0)
+            .radius(4.0)
+            .fill(if here { kit.c.hover } else { Color::TRANSPARENT })
+            // Clicking a heading puts the cursor in its block, at its source's first byte.
+            .on_press_tx(move |s: &mut State, _| s.focus_block(block, 0))
+            .child(
+                text(h.text.as_str())
+                    .key(format!("outline-text-{i}"))
+                    .font(status_style())
+                    .color(if here { kit.c.text_base } else { kit.c.text_muted })
+                    .truncate(),
+            )
+    });
+
+    let list = if entries.is_empty() {
+        col()
+            .key("outline-rows")
+            .role("listbox")
+            .label("Outline")
+            .pt(6.0)
+            .child(text("no headings").font(status_style()).color(kit.c.text_muted))
+    } else {
+        col()
+            .key("outline-rows")
+            .role("listbox")
+            .label("Outline")
+            .grow(1.0)
+            .min_h(0.0)
+            .pt(6.0)
+            .gap(2.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children(rows)
+    };
+
+    col()
+        .key("outline")
+        .role("complementary")
+        .label("Outline")
+        .w(OUTLINE_WIDTH)
+        .h_full()
+        // The side strip lifts one layer off the note's background, as the status line does.
+        .fill(kit.c.layer_01)
+        .px(12.0)
+        .py(16.0)
+        .child(text("outline").font(status_style()).color(kit.c.text_muted))
+        .child(list)
 }
 
 /// The `?` overlay: the fixed keymap (spec, "Keymap"), listed verbatim from [`KEYMAP`] so the
@@ -1201,11 +1306,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
 }
 
-/// Keys the focused field passed on: the Palette chord, the All Notes chord, the forced
-/// save, `?` while the overlay holds focus away from every field (its own toggle), and Esc
-/// for a Palette or list that somehow outlived its own modal dismissal. While a modal surface
-/// is the one thing on screen — the keymap overlay or the All Notes list — no other chord
-/// acts until `?`/Esc closes it.
+/// Keys the focused field passed on: the Palette chord, the All Notes chord, the Outline pane's
+/// toggle, the forced save, `?` while the overlay holds focus away from every field (its own
+/// toggle), and Esc for a Palette, the Outline pane or a list that somehow outlived its own
+/// modal dismissal. While a modal surface is the one thing on screen — the keymap overlay or
+/// the All Notes list — no other chord acts until `?`/Esc closes it.
 fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if s.overlay {
         return match &ev.key {
@@ -1233,6 +1338,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             s.open_palette();
             true
         }
+        Key::Command('o') if ev.mods.shift => {
+            s.outline = !s.outline;
+            true
+        }
         Key::Command('o') => {
             s.open_all_notes();
             true
@@ -1247,6 +1356,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         Key::Escape if s.palette.is_some() => {
             s.close_palette();
+            true
+        }
+        Key::Escape if s.outline => {
+            s.outline = false;
             true
         }
         _ => false,
@@ -1276,6 +1389,26 @@ fn main() {
 > the tide keeps its own list.
 
 ---
+";
+
+/// The nested note the Outline scenes show: four headings across three levels, prose, a task
+/// list and more prose between them.
+const OUTLINE_NOTE: &str = "\
+# harbor lights
+
+ships after dark keep their own weather.
+
+## the pier
+
+- [ ] chart the pier
+
+### lantern check
+
+warm the lantern.
+
+## the quay
+
+fog.
 ";
 
 /// Named states for `--snap` goldens: the inline-render surfaces as the tooling renders them.
@@ -1392,6 +1525,18 @@ const SCENES: &[(&str, fn(&mut State))] = &[
             n.query.replace_text("wax");
         }
         s.refresh_all_notes();
+    }),
+    // Ticket 10's Outline surfaces: the pane over a nested multi-heading note, the cursor in
+    // the pier's list so "## the pier" is the highlighted row, and the pane over a note with
+    // no headings at all.
+    ("outline", |s| {
+        s.load_source(OUTLINE_NOTE);
+        s.outline = true;
+        s.focus_block(3, 0); // the pier's task list: the pane highlights the section it sits in
+    }),
+    ("outline-empty", |s| {
+        s.load_source("ships after dark keep their own weather.\n");
+        s.outline = true;
     }),
 ];
 
@@ -2935,5 +3080,248 @@ mod tests {
         assert!(fits(rt.presented("all-notes").expect("the list is presented").0), "the All Notes list fits");
         assert!(fits(rt.presented("notes-filter").expect("the filter is presented").0), "its filter does");
         assert!(fits(rt.presented("notes-row-0").expect("the first row is presented").0), "and its rows do");
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+
+        // The Outline pane fits the minimum too (ticket 10): a fixed strip, its rows inside it.
+        rt.key(KeyEvent { key: Key::Command('o'), mods: Mods { shift: true, ..Mods::default() } });
+        settle(&mut rt);
+        let pane = rt.presented("outline").expect("the pane is presented").0;
+        assert!(fits(pane), "the pane fits the minimum window");
+        assert_eq!(pane[2], OUTLINE_WIDTH, "a fixed strip beside the note");
+        assert!(
+            fits(rt.presented("outline-rows").expect("the pane's list is presented").0),
+            "and the quiet pane it holds over a blank note does"
+        );
+    }
+
+    /// Presses the Outline pane's toggle chord (Ctrl+Shift+O) and commits the frame.
+    fn toggle_outline(rt: &mut Runtime<State>) {
+        rt.key(KeyEvent { key: Key::Command('o'), mods: Mods { shift: true, ..Mods::default() } });
+        rt.frame(1.0 / 60.0);
+    }
+
+    /// `Ctrl+Shift+O` toggles the Outline pane open and closed — the note never receives the
+    /// chord — and Esc closes it, like every other surface (ticket 10's toggle box).
+    #[test]
+    fn ctrl_shift_o_toggles_the_outline_pane_and_esc_closes_it() {
+        let mut rt = rt_over_source(&TempDir::new().unwrap(), OUTLINE_NOTE);
+        assert!(rt.find("outline").is_none(), "the pane starts closed: Focus mode is sidebars-free");
+
+        toggle_outline(&mut rt);
+        assert!(rt.find("outline").is_some(), "Ctrl+Shift+O opens the pane");
+        assert_eq!(note_text(&rt), "# harbor lights", "the chord never lands in the note");
+
+        toggle_outline(&mut rt);
+        assert!(rt.find("outline").is_none(), "the same chord closes it again");
+
+        // And plain Ctrl+O still opens the All Notes list, never the pane.
+        cmd(&mut rt, 'o');
+        assert!(rt.find("all-notes").is_some(), "plain Ctrl+O keeps opening the All Notes list");
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+
+        toggle_outline(&mut rt);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("outline").is_none(), "Esc closes the pane too");
+        press(&mut rt, Key::End);
+        type_keys(&mut rt, "!");
+        assert_eq!(note_text(&rt), "# harbor lights!", "and the caret is back in the note");
+    }
+
+    /// The pane sits beside the note as a fixed-width strip: the note gives up that much width
+    /// while the pane is open and takes the window whole again once it is closed.
+    #[test]
+    fn the_pane_sits_beside_the_note_and_the_note_takes_the_rest() {
+        let mut rt = rt_over_source(&TempDir::new().unwrap(), OUTLINE_NOTE);
+        let (w, h) = typography::WINDOW;
+        settle(&mut rt);
+        assert_eq!(
+            rt.presented("note").expect("the note is presented").0,
+            [0.0, 0.0, w, h - STATUS_LINE_HEIGHT],
+            "with the pane closed the note takes the window whole"
+        );
+
+        toggle_outline(&mut rt);
+        settle(&mut rt);
+        assert_eq!(
+            rt.presented("outline").expect("the pane is presented").0,
+            [w - OUTLINE_WIDTH, 0.0, OUTLINE_WIDTH, h - STATUS_LINE_HEIGHT],
+            "the pane is the side strip at the window's right"
+        );
+        // The note keeps the room the pane left — to the layout's rounding, not the point.
+        let [nx, _, nw, nh] = rt.presented("note").expect("the note is presented").0;
+        assert_eq!((nx, nh), (0.0, h - STATUS_LINE_HEIGHT), "the note keeps its edges and height");
+        assert!((nw - (w - OUTLINE_WIDTH)).abs() < 0.5, "and the pane's width: it keeps {nw} of {w}");
+    }
+
+    /// The pane lists the note's headings by level — each one indented a chosen step past the
+    /// level above it — and nothing else lists (ticket 10's first box).
+    #[test]
+    fn the_pane_lists_the_headings_by_level_indented() {
+        let mut rt = rt_over_source(&TempDir::new().unwrap(), OUTLINE_NOTE);
+        toggle_outline(&mut rt);
+        settle(&mut rt);
+
+        let shown = ["harbor lights", "the pier", "lantern check", "the quay"];
+        for (i, shown) in shown.iter().enumerate() {
+            assert_eq!(element(&rt, &format!("outline-row-{i}")).label.as_deref(), Some(*shown), "row {i} names its heading");
+            assert_eq!(element(&rt, &format!("outline-text-{i}")).text.as_deref(), Some(*shown), "and shows its text");
+        }
+        assert!(rt.find("outline-row-4").is_none(), "the note's other blocks never list");
+
+        // Each level sits one step past the one above, and a level returns to its own step.
+        let x = |rt: &Runtime<State>, i: usize| rt.presented(&format!("outline-text-{i}")).unwrap().0[0];
+        assert_eq!(x(&rt, 1) - x(&rt, 0), OUTLINE_INDENT, "the h2 sits a step past the h1");
+        assert_eq!(x(&rt, 2) - x(&rt, 1), OUTLINE_INDENT, "the h3 past the h2");
+        assert_eq!(x(&rt, 3), x(&rt, 1), "a second h2 sits where the first did");
+    }
+
+    /// Clicking a heading puts the cursor in that heading's block, at its source's first byte,
+    /// and the pane follows the edit live: renaming the heading renames its row (ticket 10's
+    /// first box, the jump).
+    #[test]
+    fn clicking_a_heading_jumps_the_cursor_to_its_block() {
+        let mut rt = rt_over_source(&TempDir::new().unwrap(), OUTLINE_NOTE);
+        toggle_outline(&mut rt);
+        settle(&mut rt);
+
+        let (x, y) = rt.find("outline-row-2").expect("the deep heading is findable");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(note_text(&rt), "### lantern check", "the click jumped the cursor into the heading's block");
+        assert_eq!(element(&rt, "note-edit").edit_range, Some([0, 0]), "at its source's first byte");
+
+        // The pane follows the edit live.
+        press(&mut rt, Key::End);
+        type_keys(&mut rt, " tonight");
+        assert_eq!(note_text(&rt), "### lantern check tonight");
+        settle(&mut rt);
+        assert_eq!(
+            element(&rt, "outline-row-2").label.as_deref(),
+            Some("lantern check tonight"),
+            "the pane's row carries the rename"
+        );
+    }
+
+    /// The pane highlights the heading containing the cursor — the last heading at or above the
+    /// focused block — and the highlight follows the cursor wherever it goes; a cursor before
+    /// the note's first heading highlights nothing (ticket 10's first box).
+    #[test]
+    fn the_pane_highlights_the_heading_containing_the_cursor() {
+        let mut rt = rt_over_source(&TempDir::new().unwrap(), OUTLINE_NOTE);
+        settle(&mut rt);
+
+        // The cursor into the pier's task list, a non-heading block: its section's heading is
+        // the highlighted one.
+        let (bx, by) = rt.find("block-3").expect("the pier's list is findable");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        toggle_outline(&mut rt);
+        settle(&mut rt);
+        let hover = blended_hover(&rt);
+        assert_eq!(element(&rt, "outline-row-1").fill, hover, "the section's heading is the highlighted row");
+        assert_eq!(element(&rt, "outline-row-0").fill, Color::TRANSPARENT, "no other row is");
+        assert_eq!(element(&rt, "outline-row-2").fill, Color::TRANSPARENT);
+        assert_eq!(element(&rt, "outline-row-3").fill, Color::TRANSPARENT);
+
+        // The highlight follows the cursor: Down into the lantern's own heading moves it.
+        press(&mut rt, Key::Down);
+        settle(&mut rt);
+        assert_eq!(element(&rt, "outline-row-2").fill, hover, "the highlight followed the cursor down");
+        assert_eq!(element(&rt, "outline-row-1").fill, Color::TRANSPARENT, "and off the row it left");
+
+        // And a cursor before the note's first heading is in no section at all.
+        let mut rt = rt_over_source(&TempDir::new().unwrap(), "before any heading\n\n# the heading\n\nbody\n");
+        toggle_outline(&mut rt);
+        settle(&mut rt);
+        assert_eq!(element(&rt, "outline-row-0").fill, Color::TRANSPARENT, "a cursor before the first heading highlights nothing");
+    }
+
+    /// A note without headings keeps its pane quiet — never a hole — and a heading typed into
+    /// the note lists as it is written, highlighted as the cursor's own section.
+    #[test]
+    fn a_note_without_headings_keeps_a_quiet_pane_until_one_is_written() {
+        let mut rt = rt_over_source(&TempDir::new().unwrap(), "ships after dark keep their own weather.\n");
+        toggle_outline(&mut rt);
+        settle(&mut rt);
+        assert!(rt.find("outline").is_some(), "the pane opens over any note");
+        assert!(rt.find("outline-row-0").is_none(), "nothing lists when there is no heading");
+        assert!(shows(&rt, "text", "no headings"), "the pane says why it is empty");
+
+        type_keys(&mut rt, "## ");
+        settle(&mut rt);
+        assert_eq!(
+            element(&rt, "outline-row-0").label.as_deref(),
+            Some("ships after dark keep their own weather."),
+            "a heading typed into the note lists as it is written"
+        );
+        assert_eq!(element(&rt, "outline-row-0").fill, blended_hover(&rt), "and the cursor's own section is the highlighted one");
+    }
+
+    /// The ticket's headless box, end to end: a multi-heading note navigates by its outline —
+    /// the chord opens the pane, a click deep in the tree jumps the cursor to that heading's
+    /// block with the pane highlighting where it landed, the arrows keep walking the note with
+    /// the pane keeping step, and Esc closes the pane with the note exactly where the cursor
+    /// is (ticket 10's third box).
+    #[test]
+    fn a_multi_heading_note_navigates_via_the_outline() {
+        let mut rt = rt_over_source(&TempDir::new().unwrap(), OUTLINE_NOTE);
+        settle(&mut rt);
+
+        toggle_outline(&mut rt);
+        settle(&mut rt);
+        assert!(rt.find("outline").is_some(), "the chord opened the pane over the multi-heading note");
+        assert!(rt.find("outline-row-3").is_some(), "every heading lists, the deep ones included");
+
+        // A click deep in the tree jumps the cursor to that heading's block.
+        let (x, y) = rt.find("outline-row-3").expect("the last heading is findable");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(note_text(&rt), "## the quay", "the click jumped to the last heading's block");
+        settle(&mut rt);
+        let hover = blended_hover(&rt);
+        assert_eq!(element(&rt, "outline-row-3").fill, hover, "and the pane highlights where the cursor landed");
+
+        // The arrows keep walking the note, and the pane keeps step.
+        press(&mut rt, Key::Down);
+        settle(&mut rt);
+        assert_eq!(note_text(&rt), "fog.", "the cursor crossed into the section's prose");
+        assert_eq!(element(&rt, "outline-row-3").fill, hover, "its section's heading stays the highlighted one");
+
+        // Esc closes the pane, the note and its cursor exactly where they are.
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("outline").is_none(), "Esc closed the pane");
+        press(&mut rt, Key::End);
+        type_keys(&mut rt, " rolls in.");
+        assert_eq!(note_text(&rt), "fog. rolls in.", "the caret stayed in the note's last block");
+    }
+
+    /// The `?` overlay documents the Outline pane's toggle (ticket 10's second box).
+    #[test]
+    fn the_keymap_overlay_documents_the_outline_toggle() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+
+        let i = KEYMAP
+            .iter()
+            .position(|(chord, _)| *chord == "Ctrl+Shift+O")
+            .expect("the shipped keymap holds the Outline pane's toggle");
+        assert_eq!(
+            element(&rt, &format!("keymap-chord-{i}")).text.as_deref(),
+            Some("Ctrl+Shift+O"),
+            "the overlay lists the pane's chord"
+        );
+        assert_eq!(
+            element(&rt, &format!("keymap-what-{i}")).text.as_deref(),
+            Some("toggle the Outline pane"),
+            "and says what it does"
+        );
     }
 }

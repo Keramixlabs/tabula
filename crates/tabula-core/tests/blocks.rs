@@ -2,7 +2,7 @@
 //! and merging them back reproduces the source byte for byte — the invariant inline render
 //! rests on, tested as a plain library (spec, "Testing Decisions").
 
-use tabula_core::{Block, ends_in_open_fence, merge_blocks, split_blocks};
+use tabula_core::{Block, ends_in_open_fence, heading, headings, merge_blocks, split_blocks};
 
 /// Splits `source`, asserts the split/merge round-trip, and hands the blocks back.
 fn round_trip(source: &str) -> Vec<Block> {
@@ -143,4 +143,60 @@ fn ends_in_open_fence_tracks_the_last_fence() {
     assert!(!ends_in_open_fence("````\nhas ``` inside\n````"));
     assert!(!ends_in_open_fence("no fences at all"));
     assert!(!ends_in_open_fence("indented code is not a fence\n    ```\n"));
+}
+
+/// A block that opens with an ATX heading reads back as one: its level is the `#` count and
+/// its text is the line stripped of the markers and the closing `#` run (the Outline pane's
+/// row, GLOSSARY). The forms that are not headings — `#has-no-space`, a seven-`#` run, an
+/// indented code line, the frontmatter's delimiter, a fence's marker — never are.
+#[test]
+fn a_block_that_opens_with_a_heading_reads_back_as_one() {
+    let reads = |content: &str, level: u8, text: &str| {
+        assert_eq!(
+            heading(content),
+            Some(tabula_core::Heading { level, text: text.to_owned() }),
+            "{content:?} is a level-{level} heading reading {text:?}"
+        );
+    };
+    reads("# wax tablets", 1, "wax tablets");
+    reads("## the pier ##", 2, "the pier");
+    reads("### lantern check ###", 3, "lantern check");
+    reads("#### quay    ", 4, "quay");
+    reads("   ## indented", 2, "indented");
+    reads("###### six", 6, "six");
+    reads("#", 1, "");
+    reads("## tag ##nospace", 2, "tag ##nospace");
+    reads("# first line only\n- not a list", 1, "first line only");
+
+    for not in [
+        "#has-no-space",
+        "####### seven",
+        "    # indented code",
+        "---\ntitle: wax\n---",
+        "```rust\nfn main() {}\n```",
+        "- a list item",
+        "plain prose",
+        "",
+    ] {
+        assert_eq!(heading(not), None, "{not:?} is not a heading");
+    }
+}
+
+/// The open note's headings list in note order, each carrying its block's index — the Outline
+/// pane's click target. Blocks without headings are simply skipped, frontmatter and fences
+/// included, and a note without headings lists none.
+#[test]
+fn the_notes_headings_list_in_note_order_with_their_block_indices() {
+    let source = "---\ntitle: wax\n---\n\n# harbor lights\n\nships after dark.\n\n## the pier\n\n- [ ] chart it\n\n### lantern check\n\n```rust\n# not a heading\n```\n";
+    let pairs = headings(&split_blocks(source));
+    let as_expected: Vec<(usize, u8, &str)> =
+        pairs.iter().map(|(i, h)| (*i, h.level, h.text.as_str())).collect();
+    assert_eq!(
+        as_expected,
+        vec![(1, 1, "harbor lights"), (3, 2, "the pier"), (5, 3, "lantern check")],
+        "each heading carries the block it lives in; nothing else lists"
+    );
+
+    assert_eq!(headings(&split_blocks("plain prose\n\nstill plain\n")), Vec::<(usize, tabula_core::Heading)>::new());
+    assert_eq!(headings(&split_blocks("")), Vec::<(usize, tabula_core::Heading)>::new());
 }

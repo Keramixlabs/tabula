@@ -6,6 +6,6 @@ pub mod file_mode;
 pub mod note;
 pub mod store;
 
-pub use blocks::{Block, ends_in_open_fence, merge_blocks, split_blocks};
+pub use blocks::{Block, Heading, ends_in_open_fence, heading, headings, merge_blocks, split_blocks};
 pub use note::{derive_title, frontmatter_tags, relative_date, snippet, split_source};
 pub use store::{ListedNote, NoteId, SearchHit, Store};
