@@ -242,3 +242,111 @@ fn the_all_notes_filter_respects_the_limit() {
     }
     assert_eq!(store.filter_notes("thought", 3, NOW).expect("the filter runs").len(), 3);
 }
+
+/// The Backup command's storage half (ticket 14): a snapshot taken at a fixed clock lands
+/// in the backups directory beside the live database, its own name carrying that clock to
+/// the millisecond and the live file's stem, and nothing else appears there.
+#[test]
+fn a_backup_lands_timestamped_beside_the_live_database() {
+    let (dir, store) = harness();
+    store.save_note("a thought\n", NOW).expect("the note saves");
+    let snapshot = store.backup(NOW + 60.0).expect("the backup writes");
+
+    let backups = dir.path().join("backups");
+    assert_eq!(
+        snapshot.parent(),
+        Some(backups.as_path()),
+        "the backups directory sits beside the live database"
+    );
+    assert!(snapshot.is_file(), "the snapshot exists");
+    let name = snapshot.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        name.starts_with("notes-backup-"),
+        "the snapshot's name carries the live file's stem: {name}"
+    );
+    assert!(
+        name.ends_with(&format!("{}.db", ((NOW + 60.0) * 1000.0) as i64)),
+        "and the clock the backup was taken at, to the millisecond: {name}"
+    );
+    let entries: Vec<_> = std::fs::read_dir(&backups)
+        .expect("the backups directory is readable")
+        .collect();
+    assert_eq!(entries.len(), 1, "the one backup is the one file in it");
+}
+
+/// The Backup round-trip (ticket 14): the snapshot opens as a store in its own right, passes
+/// SQLite's own integrity check, and holds exactly what the live one does — notes verbatim,
+/// and the FTS mirror every search reads.
+#[test]
+fn a_backup_opens_as_a_valid_store_with_identical_content() {
+    let (_dir, store) = harness();
+    let wax = store
+        .save_note("---\ntitle: wax\ntags: [capture]\n---\n\nwipe, write, wipe\n", NOW)
+        .expect("the note saves");
+    let harbor = store
+        .save_note("# harbor lights\n\nships after dark\n", NOW + 1.0)
+        .expect("the note saves");
+    let snapshot = store.backup(NOW + 60.0).expect("the backup writes");
+
+    let copy = Store::open(&snapshot).expect("the snapshot opens as a store");
+    assert!(copy.integrity_ok().expect("the integrity check runs"), "the snapshot is integrity-checked");
+    assert_eq!(copy.note_count().expect("the count reads"), 2);
+    assert_eq!(
+        copy.note_source(wax).expect("the source reads"),
+        "---\ntitle: wax\ntags: [capture]\n---\n\nwipe, write, wipe\n",
+        "frontmatter and body come back byte for byte"
+    );
+    assert_eq!(
+        copy.note_source(harbor).expect("the source reads"),
+        "# harbor lights\n\nships after dark\n"
+    );
+    let hits = copy.search("wipe", 10, NOW + 60.0).expect("the search runs");
+    assert_eq!(hits.len(), 1, "the FTS mirror came along");
+    assert_eq!(hits[0].id, wax, "and finds the note it mirrors");
+}
+
+/// Two backups never overwrite one another (ticket 14): the second clock's snapshot is its own
+/// file, and the first stays exactly what it was.
+#[test]
+fn two_backups_are_two_files_and_neither_overwrites_the_other() {
+    let (dir, store) = harness();
+    store.save_note("a thought\n", NOW).expect("the note saves");
+    let first = store.backup(NOW).expect("the first backup writes");
+    let before = std::fs::read(&first).expect("the first snapshot reads");
+    let second = store.backup(NOW + 1.0).expect("the second backup writes");
+    assert_ne!(first, second, "each backup is its own timestamped file");
+    assert_eq!(
+        std::fs::read(&first).expect("the first snapshot reads"),
+        before,
+        "the second backup never touched the first"
+    );
+    let entries: Vec<_> = std::fs::read_dir(dir.path().join("backups"))
+        .expect("the backups directory is readable")
+        .collect();
+    assert_eq!(entries.len(), 2, "both snapshots are kept");
+}
+
+/// A backup never touches the live store's own file: the bytes before are the bytes after.
+#[test]
+fn a_backup_leaves_the_live_database_byte_for_byte_what_it_was() {
+    let (dir, store) = harness();
+    store.save_note("a thought\n", NOW).expect("the note saves");
+    let before = std::fs::read(dir.path().join("notes.db")).expect("the live database reads");
+    store.backup(NOW + 60.0).expect("the backup writes");
+    assert_eq!(
+        std::fs::read(dir.path().join("notes.db")).expect("the live database reads"),
+        before,
+        "the live database is unchanged by its own backup"
+    );
+}
+
+/// A store with nothing in it backs up too: the empty snapshot opens as a valid store holding
+/// nothing (spec, Backup: full backup is one verb, whatever the store holds).
+#[test]
+fn an_empty_store_backs_up_to_an_empty_valid_snapshot() {
+    let (_dir, store) = harness();
+    let snapshot = store.backup(NOW).expect("the backup writes");
+    let copy = Store::open(&snapshot).expect("the snapshot opens as a store");
+    assert!(copy.integrity_ok().expect("the integrity check runs"));
+    assert_eq!(copy.note_count().expect("the count reads"), 0);
+}

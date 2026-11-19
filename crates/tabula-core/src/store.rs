@@ -4,7 +4,7 @@
 //! and an FTS5 virtual table mirrors each Note for the Palette and All Notes search, ranked
 //! with recency favored. Notes have no deletion path in v1.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, Result, params};
 
@@ -130,6 +130,44 @@ impl Store {
             .collect())
     }
 
+    /// The one database file this store lives in, as it was opened — the place its backups
+    /// land beside (spec, Backup). `None` only for a store opened on no path at all.
+    pub fn path(&self) -> Option<&str> {
+        self.conn.path()
+    }
+
+    /// A complete backup of the store (spec, Backup): SQLite's own `VACUUM INTO` writes a
+    /// fresh, compacted copy of every table — the notes and the FTS5 mirror both — as one new
+    /// timestamped file in the `backups` directory beside the live database, and returns the
+    /// snapshot's path. `now` (unix seconds) is the clock the snapshot's name carries, to
+    /// the millisecond, so snapshots taken moments apart are their own files. The snapshot is
+    /// itself a complete store — [`Store::open`] takes it back — and an existing file by the
+    /// same name is an error, never an overwrite: a backup never destroys what it may have
+    /// been made from.
+    pub fn backup(&self, now: f64) -> std::io::Result<PathBuf> {
+        let file = Path::new(
+            self.path()
+                .ok_or_else(|| std::io::Error::other("the store has no database file to back up beside"))?,
+        );
+        let dir = file.parent().unwrap_or_else(|| Path::new("")).join(BACKUPS_DIR);
+        std::fs::create_dir_all(&dir)?;
+        let stem = file.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("notes");
+        let snapshot = dir.join(format!("{stem}-backup-{}.db", (now * 1000.0) as i64));
+        self.conn
+            .execute("VACUUM INTO ?1", params![snapshot.to_string_lossy()])
+            .map_err(std::io::Error::other)?;
+        Ok(snapshot)
+    }
+
+    /// Whether the database passes SQLite's own `PRAGMA integrity_check` — the validity proof
+    /// a backup snapshot carries when it opens back up as a store (ticket 14).
+    pub fn integrity_ok(&self) -> Result<bool> {
+        let report: String = self
+            .conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        Ok(report == "ok")
+    }
+
     /// The FTS join every fuzzy search reads (the Palette's and the All Notes list's filter),
     /// with each hit's score: relevance (bm25's mirror) scaled by a factor that halves over a
     /// day and closes on 1 — recent and relevant first (spec: "ranked so recent and relevant
@@ -203,6 +241,10 @@ fn listed_note(row: &rusqlite::Row<'_>) -> Result<ListedNote> {
         snippet: note::snippet(&source),
     })
 }
+
+/// Where backups land (spec, Backup): the directory a snapshot is written into, beside the
+/// live database file itself.
+const BACKUPS_DIR: &str = "backups";
 
 /// The v1 schema: raw source plus the derived columns that index it, and the FTS5 mirror every
 /// search reads. Encryption-at-rest (phase 3) applies to the whole file, so nothing here
