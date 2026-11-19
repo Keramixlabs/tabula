@@ -38,14 +38,22 @@
 //! written. `?` toggles the keymap overlay, which lists the fixed keymap verbatim; Esc
 //! closes it.
 
+//! The theme (ticket 08) is gruvbox dark, pure data (spec, "Themes"): a named three-colour
+//! seed — background, foreground, accent — that the kit derives every token from, so editor
+//! text and background, markdown elements including code syntax colours, the Palette, the All
+//! Notes list, the status line and the overlays all carry one palette, and no colour is
+//! hard-coded outside the theme definition ([`crate::theme`]).
+
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rune::tok;
 use rune::{AppSpec, Color, Cx, Drag, El, KeyEvent, Key, Phase, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
 use rune_kit::markdown::{Markdown, MarkdownStyle};
+use rune_kit::Kit;
 use tabula_core::file_mode;
 use tabula_core::{Block, ListedNote, NoteId, SearchHit, Store, derive_title, ends_in_open_fence, merge_blocks, relative_date, split_blocks};
+
+mod theme;
 
 /// Focus mode's one strip of permanent chrome: the status line (GLOSSARY). The note's title
 /// and the save-state dot sit at its left end, the word count and the `?` hint at its right,
@@ -651,11 +659,12 @@ fn store_path() -> PathBuf {
 
 /// Focus mode's whole view: the note's blocks (the focused one's raw-source editor among
 /// rendered ones), the status-line strip, and — while they are open — the Palette or the
-/// keymap overlay pinned over them.
+/// keymap overlay pinned over them. Every colour on every surface comes from the active
+/// theme's kit (ticket 08) — the view names tokens, never colours.
 fn view(s: &State, _: &mut Cx<State>) -> El {
-    let t = tok::theme(true);
+    let kit = theme::active().kit();
     if let Some(n) = &s.all_notes {
-        return all_notes_surface(n, &t);
+        return all_notes_surface(n, &kit);
     }
     let source = s.source();
 
@@ -670,7 +679,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             // keep their keys and their memoized renders (the ticket's remount rule).
             let mut block = col().key(format!("block-{i}")).w_full();
             if i == s.focused {
-                block = block.child(block_editor(s, &t));
+                block = block.child(block_editor(s, &kit));
             } else {
                 block = block
                     // Clicking a rendered block puts the cursor in it (the ticket): the
@@ -703,8 +712,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                         s.focus_block(i, caret);
                     })
                     // Every rendered block is its own memoized `Markdown` view (ADR-0002):
-                    // unchanged blocks re-render from the parse cache and never remount.
-                    .child(Markdown::new(&b.content).render(&MarkdownStyle::neutral(true)));
+                    // unchanged blocks re-render from the parse cache and never remount, and
+                    // every markdown element — prose, headings, tables, syntax-coloured code
+                    // — takes its colours from the active theme's kit (ticket 08).
+                    .child(Markdown::new(&b.content).render(&MarkdownStyle::from_kit(&kit)));
             }
             block
         }));
@@ -714,24 +725,24 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .fill(t.bg)
+        .fill(kit.c.bg_base)
         .scroll(ScrollSpec { stick_bottom: false })
         .child(blocks);
 
-    let status = status_line(s, &t, &source);
+    let status = status_line(s, &kit, &source);
 
     let mut focus = col()
         .key("focus-mode")
         .w_full()
         .h_full()
-        .fill(t.bg)
+        .fill(kit.c.bg_base)
         .child(note)
         .child(status);
     if let Some(p) = &s.palette {
-        focus = focus.child(palette_overlay(p, &t));
+        focus = focus.child(palette_overlay(p, &kit));
     }
     if s.overlay {
-        focus = focus.child(keymap_overlay(&t));
+        focus = focus.child(keymap_overlay(&kit));
     }
     focus
 }
@@ -739,13 +750,14 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 /// The block holding the cursor: its raw markdown source in an editor. Enter at its end starts
 /// a new block (or breaks a line inside a fence or a table in progress); Up and Down cross
 /// into the neighboring blocks at the note's edges; `?` opens the keymap overlay instead of
-/// typing.
-fn block_editor(s: &State, t: &tok::Theme) -> El {
+/// typing. The caret and its selection take their colours from the theme's kit, as every
+/// surface does.
+fn block_editor(s: &State, kit: &Kit) -> El {
     text_input(&s.edit, note_style())
         .key("note-edit")
         .label("Note")
         .w_full()
-        .caret(t.text, t.indicator)
+        .caret(kit.c.text_base, kit.selection())
         .on_edit(|s: &mut State| &mut s.edit)
         // Enter at a block's end starts a new block (the ticket); mid-block it breaks the
         // block's own line. A field without `on_submit` would hand Return to the window's
@@ -820,8 +832,9 @@ fn block_editor(s: &State, t: &tok::Theme) -> El {
 
 /// The status line (GLOSSARY): the note's title and save-state dot at the left end, the word
 /// count and the `?` hint at the right, nothing else. The dot is bright while the buffer holds
-/// keystrokes the store does not have, dim once they are written (spec, "Status line").
-fn status_line(s: &State, t: &tok::Theme, source: &str) -> El {
+/// keystrokes the store does not have, dim once they are written (spec, "Status line"); the
+/// strip and everything in it carries the active theme's palette (ticket 08).
+fn status_line(s: &State, kit: &Kit, source: &str) -> El {
     let title = derive_title(source);
     let shown = if title.is_empty() { "untitled" } else { title.as_str() };
     let words = source.split_whitespace().count();
@@ -839,13 +852,15 @@ fn status_line(s: &State, t: &tok::Theme, source: &str) -> El {
                 .w(8.0)
                 .h(8.0)
                 .radius(4.0)
-                .fill(if s.dirty { t.text } else { t.text_secondary }),
+                // The dot's brightness is the buffer's state — the theme's primary and
+                // muted text are its two looks, never colours of their own.
+                .fill(if s.dirty { kit.c.text_base } else { kit.c.text_muted }),
         )
         .child(
             text(shown)
                 .key("status-title")
                 .font(status_style())
-                .color(t.text_secondary)
+                .color(kit.c.text_muted)
                 .mr(12.0)
                 .truncate(),
         );
@@ -858,7 +873,7 @@ fn status_line(s: &State, t: &tok::Theme, source: &str) -> El {
             text(format!("{words} words"))
                 .key("status-words")
                 .font(status_style())
-                .color(t.text_secondary),
+                .color(kit.c.text_muted),
         )
         .child(
             // The `?` hint presses like the key it names: it opens the keymap overlay.
@@ -867,11 +882,11 @@ fn status_line(s: &State, t: &tok::Theme, source: &str) -> El {
                 .role("button")
                 .label("Open the keymap overlay")
                 .radius(4.0)
-                .border(1.0, t.card_border)
+                .border(1.0, kit.c.border_muted)
                 .px(5.0)
                 .center_y()
                 .on_press(|s: &mut State| s.open_overlay())
-                .child(text("?").font(status_style()).color(t.text_secondary)),
+                .child(text("?").font(status_style()).color(kit.c.text_muted)),
         );
 
     el()
@@ -879,7 +894,8 @@ fn status_line(s: &State, t: &tok::Theme, source: &str) -> El {
         .role("status")
         .w_full()
         .h(STATUS_LINE_HEIGHT)
-        .fill(t.card)
+        // The one strip of chrome lifts one layer off the note's background.
+        .fill(kit.c.layer_01)
         .px(12.0)
         .justify_between()
         .center_y()
@@ -890,7 +906,7 @@ fn status_line(s: &State, t: &tok::Theme, source: &str) -> El {
 /// The `?` overlay: the fixed keymap (spec, "Keymap"), listed verbatim from [`KEYMAP`] so the
 /// overlay can never drift from what the app does. `?` toggles it, Esc closes it, and while it
 /// is open no other chord acts.
-fn keymap_overlay(t: &tok::Theme) -> El {
+fn keymap_overlay(kit: &Kit) -> El {
     let rows = KEYMAP.iter().enumerate().map(|(i, (chord, what))| {
         row()
             .key(format!("keymap-row-{i}"))
@@ -900,44 +916,46 @@ fn keymap_overlay(t: &tok::Theme) -> El {
                 text(*chord)
                     .key(format!("keymap-chord-{i}"))
                     .font(status_style())
-                    .color(t.text)
+                    .color(kit.c.text_base)
                     .min_w(64.0),
             )
             .child(
                 text(*what)
                     .key(format!("keymap-what-{i}"))
                     .font(status_style())
-                    .color(t.text_secondary),
+                    .color(kit.c.text_muted),
             )
     });
 
-    col()
-        .key("keymap-overlay")
-        .role("dialog")
-        .label("Keymap")
-        .pin(Some(40.0), Some(36.0), Some(40.0), None)
-        .fill(t.card)
-        .radius(8.0)
-        .border(1.0, t.card_border)
-        .shadow(3.0, 16.0, t.shadow)
-        .modal(true, |s: &mut State| s.close_overlay())
-        .py(10.0)
-        .px(14.0)
-        .gap(4.0)
-        .child(text("keymap").font(status_style()).color(t.text))
-        .children(rows)
+    kit.elevate(
+        col()
+            .key("keymap-overlay")
+            .role("dialog")
+            .label("Keymap")
+            .pin(Some(40.0), Some(36.0), Some(40.0), None)
+            .fill(kit.c.layer_02)
+            .radius(8.0)
+            .border(1.0, kit.c.border_base)
+            .modal(true, |s: &mut State| s.close_overlay())
+            .py(10.0)
+            .px(14.0)
+            .gap(4.0)
+            .child(text("keymap").font(status_style()).color(kit.c.text_base))
+            .children(rows),
+        &kit.elevation.overlay,
+    )
 }
 
 /// The Palette (GLOSSARY): a query field on top, its ranked hits under it, pinned over the
 /// note. It is a modal — Esc dismisses it, the note behind it is inert — and Enter opens the
 /// chosen hit.
-fn palette_overlay(p: &Palette, t: &tok::Theme) -> El {
+fn palette_overlay(p: &Palette, kit: &Kit) -> El {
     let query = text_input(&p.query, note_style())
         .key("palette-query")
         .label("Search notes")
         .w_full()
         .single_line()
-        .caret(t.text, t.indicator)
+        .caret(kit.c.text_base, kit.selection())
         .on_edit(|s: &mut State| {
             &mut s.palette.as_mut().expect("the query lives while the Palette is open").query
         })
@@ -966,12 +984,14 @@ fn palette_overlay(p: &Palette, t: &tok::Theme) -> El {
             .px(12.0)
             .py(6.0)
             .radius(6.0)
-            .fill(if i == p.selected { t.hover } else { Color::TRANSPARENT })
+            // The chosen hit's fill is the theme's hover state — the palette's one
+            // selection colour, never a colour of its own.
+            .fill(if i == p.selected { kit.c.hover } else { Color::TRANSPARENT })
             .on_press_tx(move |s: &mut State, _| s.open_hit(i))
             .child(
                 text(shown)
                     .font(note_style())
-                    .color(if i == p.selected { t.text } else { t.text_secondary }),
+                    .color(if i == p.selected { kit.c.text_base } else { kit.c.text_muted }),
             )
     });
 
@@ -983,7 +1003,7 @@ fn palette_overlay(p: &Palette, t: &tok::Theme) -> El {
             .pt(10.0)
             .px(12.0)
             .pb(6.0)
-            .child(text(hint).font(note_style()).color(t.text_secondary))
+            .child(text(hint).font(note_style()).color(kit.c.text_muted))
     } else {
         col()
             .key("palette-results")
@@ -995,19 +1015,21 @@ fn palette_overlay(p: &Palette, t: &tok::Theme) -> El {
             .children(rows)
     };
 
-    col()
-        .key("palette")
-        .role("dialog")
-        .label("Palette")
-        .pin(Some(40.0), Some(36.0), Some(40.0), None)
-        .fill(t.card)
-        .radius(8.0)
-        .border(1.0, t.card_border)
-        .shadow(3.0, 16.0, t.shadow)
-        .modal(true, |s: &mut State| s.close_palette())
-        .py(10.0)
-        .child(col().px(12.0).child(query))
-        .child(results)
+    kit.elevate(
+        col()
+            .key("palette")
+            .role("dialog")
+            .label("Palette")
+            .pin(Some(40.0), Some(36.0), Some(40.0), None)
+            .fill(kit.c.layer_02)
+            .radius(8.0)
+            .border(1.0, kit.c.border_base)
+            .modal(true, |s: &mut State| s.close_palette())
+            .py(10.0)
+            .child(col().px(12.0).child(query))
+            .child(results),
+        &kit.elevation.overlay,
+    )
 }
 
 /// The All Notes list (GLOSSARY): the browsable list of every note, full-window over the
@@ -1015,13 +1037,13 @@ fn palette_overlay(p: &Palette, t: &tok::Theme) -> El {
 /// note's title, relative date, snippet and tags. It is a modal: Esc returns to the note
 /// exactly as it was, Enter opens the chosen row's note in Focus mode, a click opens the row
 /// it landed on.
-fn all_notes_surface(n: &AllNotes, t: &tok::Theme) -> El {
+fn all_notes_surface(n: &AllNotes, kit: &Kit) -> El {
     let filter = text_input(&n.query, note_style())
         .key("notes-filter")
         .label("Filter notes")
         .w_full()
         .single_line()
-        .caret(t.text, t.indicator)
+        .caret(kit.c.text_base, kit.selection())
         .on_edit(|s: &mut State| {
             &mut s.all_notes.as_mut().expect("the filter lives while the list is open").query
         })
@@ -1052,7 +1074,8 @@ fn all_notes_surface(n: &AllNotes, t: &tok::Theme) -> El {
             .py(8.0)
             .gap(2.0)
             .radius(6.0)
-            .fill(if i == n.selected { t.hover } else { Color::TRANSPARENT })
+            // The chosen row's fill is the theme's hover state, as the Palette's chosen hit.
+            .fill(if i == n.selected { kit.c.hover } else { Color::TRANSPARENT })
             .on_press_tx(move |s: &mut State, _| s.open_listed(i));
         // The title keeps the room it has, cut with an ellipsis, so a long one never pushes
         // the date off the row.
@@ -1067,7 +1090,7 @@ fn all_notes_surface(n: &AllNotes, t: &tok::Theme) -> El {
                         text(shown)
                             .key(format!("notes-row-title-{i}"))
                             .font(note_style())
-                            .color(if i == n.selected { t.text } else { t.text_secondary })
+                            .color(if i == n.selected { kit.c.text_base } else { kit.c.text_muted })
                             .shrink()
                             .mr(12.0)
                             .truncate(),
@@ -1076,7 +1099,7 @@ fn all_notes_surface(n: &AllNotes, t: &tok::Theme) -> El {
                         text(relative_date(unix_now() - listed.updated_at))
                             .key(format!("notes-row-date-{i}"))
                             .font(status_style())
-                            .color(t.text_secondary),
+                            .color(kit.c.text_muted),
                     ),
             )
             // A note with nothing past its title (snippet "") shows no blank line for it.
@@ -1084,7 +1107,7 @@ fn all_notes_surface(n: &AllNotes, t: &tok::Theme) -> El {
                 text(listed.snippet.as_str())
                     .key(format!("notes-row-snippet-{i}"))
                     .font(status_style())
-                    .color(t.text_secondary)
+                    .color(kit.c.text_muted)
                     .truncate()
             }));
         let tags = listed
@@ -1098,7 +1121,7 @@ fn all_notes_surface(n: &AllNotes, t: &tok::Theme) -> El {
                 text(tags)
                     .key(format!("notes-row-tags-{i}"))
                     .font(status_style())
-                    .color(t.text_secondary),
+                    .color(kit.c.text_muted),
             );
         }
         list_row
@@ -1114,7 +1137,7 @@ fn all_notes_surface(n: &AllNotes, t: &tok::Theme) -> El {
             .min_h(0.0)
             .px(20.0)
             .pt(10.0)
-            .child(text(hint).font(note_style()).color(t.text_secondary))
+            .child(text(hint).font(note_style()).color(kit.c.text_muted))
     } else {
         col()
             .key("notes-rows")
@@ -1135,7 +1158,7 @@ fn all_notes_surface(n: &AllNotes, t: &tok::Theme) -> El {
         .label("All Notes")
         .w_full()
         .h_full()
-        .fill(t.bg)
+        .fill(kit.c.bg_base)
         // The modal layer owns Esc (and a click outside, which a full-window surface never
         // gets): it is the one dismissal the note's own fields cannot swallow.
         .modal(true, |s: &mut State| s.close_all_notes())
@@ -1410,9 +1433,27 @@ mod tests {
         element(rt, "note-edit").text.unwrap_or_default()
     }
 
+    /// The theme's hover token as the runtime's blend mode resolves it. The kit's translucent
+    /// tokens are authored for sRGB blending; a window (and the headless Runtime, by default)
+    /// that blends in linear light re-solves their alpha over the theme's background — the
+    /// same `for_blend` the kit itself runs under, so the expected fill is exactly the one on
+    /// screen (rune-core `theme.rs`, "Tokens resolve for the blend mode of the window").
+    fn blended_hover(rt: &Runtime<State>) -> rune::Color {
+        rune::theme::with_blend(rt.srgb_blend(), || crate::theme::active().kit().c.hover)
+    }
+
     /// Whether some element on screen has role `role` and shows `text`.
     fn shows(rt: &Runtime<State>, role: &str, text: &str) -> bool {
         rt.elements().into_iter().any(|e| e.role == role && e.text.as_deref() == Some(text))
+    }
+
+    /// The element with role `role` that shows `text`, as the last frame presented it — the
+    /// way rendered markdown blocks (keyless, role-named) are inspected.
+    fn info_of(rt: &Runtime<State>, role: &str, text: &str) -> rune::ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.role == role && e.text.as_deref() == Some(text))
+            .unwrap_or_else(|| panic!("a {role} showing {text:?} is on screen"))
     }
 
     /// Types `s` into the focused field, Return included, then commits the frame.
@@ -1582,7 +1623,7 @@ mod tests {
 
         rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
         for _ in 0..30 { rt.frame(1.0 / 60.0); } // the selection's fill color settles
-        let hover = tok::theme(true).hover;
+        let hover = blended_hover(&rt);
         assert_eq!(element(&rt, "palette-row-1").fill, hover, "Down moved the choice to the second hit");
         assert_ne!(element(&rt, "palette-row-0").fill, hover, "and off the first");
 
@@ -1620,16 +1661,83 @@ mod tests {
     #[test]
     fn the_save_dot_is_bright_while_dirty_and_dims_once_flushed() {
         let dir = TempDir::new().unwrap();
-        let t = tok::theme(true);
+        let kit = crate::theme::active().kit();
         let mut rt = rt_over(&dir);
-        assert_eq!(element(&rt, "save-dot").fill, t.text_secondary, "a fresh note is clean: the dot is dim");
+        assert_eq!(element(&rt, "save-dot").fill, kit.c.text_muted, "a fresh note is clean: the dot is dim");
 
         type_keys(&mut rt, "a thought");
         rt.frame(0.1); // still inside the debounce
-        assert_eq!(element(&rt, "save-dot").fill, t.text, "unsaved keystrokes make the dot bright");
+        assert_eq!(element(&rt, "save-dot").fill, kit.c.text_base, "unsaved keystrokes make the dot bright");
 
         rt.frame(AUTOSAVE_DEBOUNCE + 0.1);
-        assert_eq!(element(&rt, "save-dot").fill, t.text_secondary, "the debounced write dims it again");
+        assert_eq!(element(&rt, "save-dot").fill, kit.c.text_muted, "the debounced write dims it again");
+    }
+
+    /// Ticket 08's headless theme box: every surface's rendered colors read from the active
+    /// palette — the gruvbox kit's background, layer and ink tokens are exactly what the
+    /// frame painted, and none of them is the framework's neutral default.
+    #[test]
+    fn every_surface_reads_the_active_palette() {
+        let kit = crate::theme::active().kit();
+        let rt = rt_over(&TempDir::new().unwrap());
+
+        // The note surface and the window behind it are the theme's background.
+        assert_eq!(element(&rt, "focus-mode").fill, kit.c.bg_base, "the window carries the gruvbox background");
+        assert_eq!(element(&rt, "note").fill, kit.c.bg_base, "and so does the note surface");
+
+        // The status line lifts one layer off it, its pieces in the theme's muted ink.
+        assert_eq!(element(&rt, "status-line").fill, kit.c.layer_01, "the status line is the theme's first layer");
+        assert_eq!(element(&rt, "status-title").text_color, Some(kit.c.text_muted), "its title is the theme's muted ink");
+        assert_eq!(element(&rt, "status-words").text_color, Some(kit.c.text_muted), "its word count too");
+        assert_eq!(element(&rt, "save-dot").fill, kit.c.text_muted, "a clean note's dot is the muted ink");
+
+        // And the gruvbox palette actually applies: nothing on screen is the framework's own
+        // dark theme.
+        assert_ne!(element(&rt, "focus-mode").fill, rune::tok::theme(true).bg);
+        assert_ne!(element(&rt, "focus-mode").fill, Kit::neutral(true).c.bg_base);
+        assert_ne!(element(&rt, "status-title").text_color, Some(rune::tok::theme(true).text_secondary));
+    }
+
+    /// The overlays carry the theme too: the keymap overlay floats a layer above the gruvbox
+    /// note, its chords in the theme's base ink, its explanations muted (ticket 08).
+    #[test]
+    fn the_keymap_overlay_carries_the_theme() {
+        let kit = crate::theme::active().kit();
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(element(&rt, "keymap-overlay").fill, kit.c.layer_02, "the overlay is the theme's second layer");
+        assert_eq!(element(&rt, "keymap-chord-0").text_color, Some(kit.c.text_base), "a chord is the base ink");
+        assert_eq!(element(&rt, "keymap-what-0").text_color, Some(kit.c.text_muted), "its explanation is muted");
+    }
+
+    /// Markdown elements take their colors from the active palette (ticket 08): over the
+    /// mixed note, rendered prose carries the theme's base ink, and the code fence floats on
+    /// the theme's first layer with its syntax colours derived from the theme's ink — so no
+    /// rendered construct is painted outside the gruvbox palette.
+    #[test]
+    fn markdown_elements_take_their_colors_from_the_palette() {
+        let kit = crate::theme::active().kit();
+        let mut rt = rt_over_source(&TempDir::new().unwrap(), MIXED_NOTE);
+        settle(&mut rt);
+
+        let prose = info_of(&rt, "text", "ships after dark keep their own weather.");
+        assert_eq!(prose.text_color, Some(kit.c.text_base), "rendered prose is the theme's base ink");
+        assert_ne!(prose.text_color, Some(rune::tok::theme(true).text), "not the framework's ink");
+
+        let code = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "code")
+            .expect("the fenced code block renders");
+        assert_eq!(code.fill, kit.c.layer_01, "the code block floats on the theme's first layer");
+
+        // And the syntax colours inside it follow the theme: the muted token lightness steps
+        // from the gruvbox ink, so every highlighted keyword reads gruvbox, not neutral.
+        let syntax = rune_kit::syntax::SyntaxTheme::from_kit(&kit);
+        assert_ne!(syntax.color(rune_kit::syntax::Syntax::Keyword), rune_kit::syntax::SyntaxTheme::neutral(true).color(rune_kit::syntax::Syntax::Keyword));
+        assert_eq!(syntax.color(rune_kit::syntax::Syntax::Comment), kit.c.text_muted.mix(kit.c.text_faint, 0.4), "comments are the theme's quieter greys");
     }
 
     /// A title longer than the status line's room is cut with an ellipsis, and the word count
@@ -2636,7 +2744,7 @@ mod tests {
         for _ in 0..30 {
             rt.frame(1.0 / 60.0); // the selection's fill color settles
         }
-        let hover = tok::theme(true).hover;
+        let hover = blended_hover(&rt);
         assert_eq!(element(&rt, "notes-row-1").fill, hover, "Down moved the choice to the second row");
         assert_ne!(element(&rt, "notes-row-0").fill, hover, "and off the first");
 
