@@ -27,3 +27,19 @@ _Avoid_: external note, linked note
 **Ephemeral**:
 How a note was *used* — captured quickly, probably never opened again — never a retention property. Notes are never deleted automatically.
 _Avoid_: scratch TTL, auto-expiring, disposable
+
+**Inline render**:
+The editing model: every block renders formatted except the one holding the cursor, which shows its markdown source.
+_Avoid_: WYSIWYG, live preview, split pane
+
+**Book**:
+A note that grew up — one long note navigated by its heading outline. Not a distinct entity, not a container of other notes.
+_Avoid_: notebook, project, collection
+
+**Outline**:
+The heading tree of the open note, shown in a collapsible side pane.
+_Avoid_: TOC, sidebar
+
+**All Notes**:
+The browsable list of every note — recent first, fuzzy-filterable — the Palette's big brother, opened with `Ctrl+O`.
+_Avoid_: library, archive
