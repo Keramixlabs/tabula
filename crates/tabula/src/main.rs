@@ -43,17 +43,27 @@
 //! text and background, markdown elements including code syntax colours, the Palette, the All
 //! Notes list, the status line and the overlays all carry one palette, and no colour is
 //! hard-coded outside the theme definition ([`crate::theme`]).
+//!
+//! The typography (ticket 09) is deliberate, pure data too ([`crate::typography`]): the
+//! prose sans is Inter and the code mono IBM Plex Mono, the four faces embedded so the app
+//! renders identically on any machine; prose is 15 on 24 everywhere — editor and rendered
+//! blocks one rhythm — the headings ladder 24/19/16.5/14.5, code sits at 13.5 on 21, and the
+//! note column holds a centred 640-point measure with generous gutters. The window opens at
+//! its chosen default and resizes no smaller than its chosen minimum.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rune::{AppSpec, Color, Cx, Drag, El, KeyEvent, Key, Phase, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
-use rune_kit::markdown::{Markdown, MarkdownStyle};
+use rune::{AppSpec, Color, Cx, Drag, El, KeyEvent, Key, Phase, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+use rune_kit::markdown::Markdown;
 use rune_kit::Kit;
 use tabula_core::file_mode;
 use tabula_core::{Block, ListedNote, NoteId, SearchHit, Store, derive_title, ends_in_open_fence, merge_blocks, relative_date, split_blocks};
 
 mod theme;
+mod typography;
+
+use typography::{note_style, status_style};
 
 /// Focus mode's one strip of permanent chrome: the status line (GLOSSARY). The note's title
 /// and the save-state dot sit at its left end, the word count and the `?` hint at its right,
@@ -100,16 +110,6 @@ struct Snapshot {
 /// The blank line every block keeps after it when Enter starts a new one: the separator inline
 /// render's blocks are written with (canonically one, whatever blank run the note had).
 const BLOCK_SEPARATOR: &str = "\n\n";
-
-/// The note surface's prose. Deliberate typography is its own ticket; this is the working set.
-fn note_style() -> TextStyle {
-    TextStyle::new(15.0, 400.0).lh(24.0)
-}
-
-/// The status line's type: one quiet size for every piece of chrome it holds.
-fn status_style() -> TextStyle {
-    TextStyle::new(12.0, 400.0)
-}
 
 /// The buffer the open note lives in. Focus mode's every launch opens the SQLite store
 /// (ADR-0001); a path argument opens **File mode** (GLOSSARY) instead, whose saves go to the
@@ -328,6 +328,13 @@ impl State {
         // The caret has to sit at the end of a row: after the Enter that broke one, the source
         // ends in a newline and the caret is on the blank line that lets the table go.
         rows > 0 && !content.ends_with('\n')
+    }
+
+    /// Whether the focused block's source is a fenced code construct — open or closed, ```
+    /// or `~~~` — so the raw source under the cursor edits in the mono family, as it renders
+    /// (ticket 09: the code family wired app-wide, the editing surface included).
+    fn focused_is_fence(&self) -> bool {
+        self.edit.text.starts_with("```") || self.edit.text.starts_with("~~~")
     }
 
     /// Enter in the focused block: mid-block it breaks the block's own line; at a block's end
@@ -670,10 +677,14 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 
     let blocks = col()
         .key("blocks")
-        .w_full()
-        .px(24.0)
-        .py(20.0)
-        .gap(8.0)
+        // The note's measure (ticket 09): the widest line its prose runs, held with generous
+        // gutters — the window centres it when it is wider, and shrinks it edge to edge when
+        // it is narrower (`.shrink()` lets the measure give up its last points).
+        .w(typography::MEASURE)
+        .shrink()
+        .px(typography::NOTE_MARGIN)
+        .py(typography::NOTE_TOP)
+        .gap(typography::BLOCK_GAP)
         .children(s.blocks.iter().enumerate().map(|(i, b)| {
             // Stable block keys: appending adds `block-N` after the rest, and earlier blocks
             // keep their keys and their memoized renders (the ticket's remount rule).
@@ -714,8 +725,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                     // Every rendered block is its own memoized `Markdown` view (ADR-0002):
                     // unchanged blocks re-render from the parse cache and never remount, and
                     // every markdown element — prose, headings, tables, syntax-coloured code
-                    // — takes its colours from the active theme's kit (ticket 08).
-                    .child(Markdown::new(&b.content).render(&MarkdownStyle::from_kit(&kit)));
+                    // — takes its colours from the active theme's kit (ticket 08) and its
+                    // type from the deliberate hierarchy (ticket 09).
+                    .child(Markdown::new(&b.content).render(&typography::markdown_style(&kit)));
             }
             block
         }));
@@ -727,7 +739,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .min_h(0.0)
         .fill(kit.c.bg_base)
         .scroll(ScrollSpec { stick_bottom: false })
-        .child(blocks);
+        // The measure centres in whatever room the window gives (ticket 09): wide windows
+        // frame it with equal gutters, narrow ones take it edge to edge.
+        .child(row().w_full().justify_center().child(blocks));
 
     let status = status_line(s, &kit, &source);
 
@@ -751,9 +765,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 /// a new block (or breaks a line inside a fence or a table in progress); Up and Down cross
 /// into the neighboring blocks at the note's edges; `?` opens the keymap overlay instead of
 /// typing. The caret and its selection take their colours from the theme's kit, as every
-/// surface does.
+/// surface does, and the source edits in the family it renders in — the prose sans, or the
+/// code mono inside a fenced construct (ticket 09).
 fn block_editor(s: &State, kit: &Kit) -> El {
-    text_input(&s.edit, note_style())
+    text_input(&s.edit, typography::source_style(s.focused_is_fence()))
         .key("note-edit")
         .label("Note")
         .w_full()
@@ -1394,7 +1409,13 @@ fn main() {
         scenes: SCENES,
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new("tabula", (640.0, 480.0), init, view)
+        // The typography ticket's chosen window (ticket 09): a default wide enough to frame
+        // the measure, a minimum that keeps the surfaces whole, and the app's own embedded
+        // faces behind the named sans and mono slots.
+        min_size: Some(typography::MIN_WINDOW),
+        fonts: typography::FONT_FILES,
+        families: typography::FAMILIES,
+        ..AppSpec::new("tabula", typography::WINDOW, init, view)
     };
     rune::App::new(spec)
         // Closing the window flushes the note (spec, "Autosave"); the state's own Drop does
@@ -1409,15 +1430,28 @@ mod tests {
     use rune::{Env, Ime, Mods, Runtime};
     use tempfile::TempDir;
 
-    /// The full app over a real SQLite database in a fresh temp directory — the same shape the
-    /// XDG data home gives the real app, never a mock (spec, "Testing Decisions").
-    fn rt_over(dir: &TempDir) -> Runtime<State> {
-        let state = State::open(&dir.path().join("notes.db"));
-        let mut rt = Runtime::new(state, view, (640.0, 480.0), Env { system_dark: true, scale: 1.0 });
+    /// The full app over `state` at `size`, driven through the app's own text system — the
+    /// same faces and family slots the windowed run and the headless tooling render with
+    /// (ticket 09), so what the tests assert is what the window shows. Never a mock (spec,
+    /// "Testing Decisions"): real state, real store, the real view.
+    fn rt_with(state: State, size: (f32, f32)) -> Runtime<State> {
+        let mut rt = Runtime::with_text(
+            state,
+            view,
+            size,
+            Env { system_dark: true, scale: 1.0 },
+            typography::text_system(),
+        );
         rt.poll = Some(poll);
         rt.on_key = Some(on_key);
         rt.frame(0.0);
         rt
+    }
+
+    /// The full app over a real SQLite database in a fresh temp directory at the window the
+    /// app opens — the same shape the XDG data home gives the real app.
+    fn rt_over(dir: &TempDir) -> Runtime<State> {
+        rt_with(State::open(&dir.path().join("notes.db")), typography::WINDOW)
     }
 
     /// The element keyed `key`, as the last frame presented it.
@@ -1482,14 +1516,15 @@ mod tests {
     #[test]
     fn a_fresh_launch_renders_focus_mode() {
         let rt = rt_over(&TempDir::new().unwrap());
+        let (w, h) = typography::WINDOW;
 
         let (_, status_y) = rt.find("status-line").expect("the status line is findable by key");
         let status = rt.presented("status-line").expect("the status line is presented").0;
-        assert_eq!(status, [0.0, 480.0 - STATUS_LINE_HEIGHT, 640.0, STATUS_LINE_HEIGHT]);
-        assert!(status_y > 480.0 - STATUS_LINE_HEIGHT, "the status line sits at the bottom");
+        assert_eq!(status, [0.0, h - STATUS_LINE_HEIGHT, w, STATUS_LINE_HEIGHT]);
+        assert!(status_y > h - STATUS_LINE_HEIGHT, "the status line sits at the bottom");
 
         let note = rt.presented("note").expect("the note surface is presented").0;
-        assert_eq!(note, [0.0, 0.0, 640.0, 480.0 - STATUS_LINE_HEIGHT], "the note surface fills everything above the status line");
+        assert_eq!(note, [0.0, 0.0, w, h - STATUS_LINE_HEIGHT], "the note surface fills everything above the status line");
         assert_eq!(note_text(&rt), "", "and the note it holds is blank");
     }
 
@@ -1752,7 +1787,7 @@ mod tests {
         let [wx, _, ww, _] = rt.presented("status-words").expect("the word count is presented").0;
         assert!(w > 0.0, "the title keeps the room it has");
         assert!(x + w <= wx + 0.5, "the cut title never reaches the word count");
-        assert!(wx + ww <= 640.0 - 12.0, "the word count keeps its place at the right edge");
+        assert!(wx + ww <= typography::WINDOW.0 - 12.0, "the word count keeps its place at the right edge");
         assert_eq!(
             element(&rt, "status-title").text.as_deref(),
             Some(long),
@@ -2091,12 +2126,7 @@ mod tests {
     /// Palette's open path takes, the cursor in the first block's raw source.
     fn rt_over_source(dir: &TempDir, source: &str) -> Runtime<State> {
         let store = Store::open(dir.path().join("notes.db")).unwrap();
-        let state = State::over(store, source);
-        let mut rt = Runtime::new(state, view, (640.0, 480.0), Env { system_dark: true, scale: 1.0 });
-        rt.poll = Some(poll);
-        rt.on_key = Some(on_key);
-        rt.frame(0.0);
-        rt
+        rt_with(State::over(store, source), typography::WINDOW)
     }
 
     /// Whether some element on screen has role `role` and shows text containing `part`.
@@ -2447,12 +2477,7 @@ mod tests {
         std::fs::write(&file, source).expect("the note file is written");
         let state =
             State::open_file(&file, &dir.path().join("notes.db")).expect("the file opens as the buffer");
-        let mut rt =
-            Runtime::new(state, view, (640.0, 480.0), Env { system_dark: true, scale: 1.0 });
-        rt.poll = Some(poll);
-        rt.on_key = Some(on_key);
-        rt.frame(0.0);
-        rt
+        rt_with(state, typography::WINDOW)
     }
 
     /// What the `.md` file on disk holds right now.
@@ -2781,5 +2806,134 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("all-notes").is_none(), "Esc still closes the list");
         assert_eq!(note_text(&rt), "", "and the blank note is where the caret returns");
+    }
+
+    /// The note column holds its measure (ticket 09): a wide window centres it with equal
+    /// gutters, the default window frames it, and a window narrower than the measure shrinks
+    /// it edge to edge — the margins chosen, not defaulted.
+    #[test]
+    fn the_note_column_holds_its_measure_against_the_window() {
+        let source = "# wax tablets\n\nwipe, write, wipe.\n";
+        let wide = (1200.0, 800.0);
+
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("notes.db")).unwrap();
+        let mut rt = rt_with(State::over(store, source), wide);
+        settle(&mut rt);
+        let [x, _, w, _] = rt.presented("blocks").expect("the note column is presented").0;
+        assert_eq!(w, typography::MEASURE, "the column keeps its measure however wide the window");
+        assert_eq!(x, (wide.0 - typography::MEASURE) / 2.0, "a wide window centres it with equal gutters");
+        drop(rt);
+
+        let mut rt = rt_over_source(&TempDir::new().unwrap(), source);
+        settle(&mut rt);
+        let [x, _, w, _] = rt.presented("blocks").expect("the note column is presented").0;
+        assert_eq!(w, typography::MEASURE, "the default window frames the whole measure");
+        assert_eq!(x, (typography::WINDOW.0 - typography::MEASURE) / 2.0, "with equal gutters");
+        drop(rt);
+
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("notes.db")).unwrap();
+        let mut rt = rt_with(State::over(store, source), typography::MIN_WINDOW);
+        settle(&mut rt);
+        let [x, _, w, _] = rt.presented("blocks").expect("the note column is presented").0;
+        assert_eq!((x, w), (0.0, typography::MIN_WINDOW.0), "a narrower window takes the measure edge to edge");
+    }
+
+    /// The headings step a deliberate ladder — every level taller than the one under it, the
+    /// body between them at its own 24-point rhythm (ticket 09's hierarchy).
+    #[test]
+    fn headings_step_a_deliberate_hierarchy() {
+        let source = "# one\n\n## two\n\n### three\n\n#### four\n\nbody text\n\ntail\n";
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("notes.db")).unwrap();
+        let mut state = State::over(store, source);
+        // The cursor lands in the tail block, so every heading and the body render formatted.
+        state.focus_block(5, 0);
+        let mut rt = rt_with(state, typography::WINDOW);
+        settle(&mut rt);
+
+        let height = |t: &str| info_of(&rt, "heading", t).rect[3];
+        let [h1, h2, h3, h4] = ["one", "two", "three", "four"].map(height);
+        assert!(h1 > h2, "the h1 steps over the h2: {h1} > {h2}");
+        assert!(h2 > h3, "the h2 steps over the h3: {h2} > {h3}");
+        assert!(h3 > h4, "the h3 steps over the muted h4 rung: {h3} > {h4}");
+        assert_eq!(
+            info_of(&rt, "text", "body text").rect[3],
+            note_style().line_px(),
+            "the body keeps its own 24-point rhythm"
+        );
+    }
+
+    /// Code edits in the mono family (ticket 09): the same source line, held under the
+    /// cursor inside a fence, lays its caret where IBM Plex Mono's advances put it — a sans
+    /// fallback would lay it exactly where the prose block's caret sits. The Runtime drives
+    /// through the app's own text system, so this is the wiring the window uses.
+    #[test]
+    fn code_edits_in_the_mono_family() {
+        assert_eq!(rt_over(&TempDir::new().unwrap()).text.families(), typography::FAMILIES,
+            "the tests drive the app through its shipped sans and mono slots");
+
+        let line = "fn main() {}";
+        let source = format!("{line}\n\n```rust\n{line}\n```\n");
+        let dir = TempDir::new().unwrap();
+
+        let store = Store::open(dir.path().join("notes.db")).unwrap();
+        let mut state = State::over(store, &source);
+        state.focus_block(0, line.len()); // the caret at the prose line's end
+        let mut rt = rt_with(state, typography::WINDOW);
+        settle(&mut rt);
+        let prose_x = element(&rt, "note-edit").caret.expect("the prose caret shows")[0];
+        drop(rt);
+
+        let store = Store::open(dir.path().join("notes.db")).unwrap();
+        let mut state = State::over(store, &source);
+        let fence_caret = "```rust\n".len() + line.len(); // the same line, inside the fence
+        state.focus_block(1, fence_caret);
+        let mut rt = rt_with(state, typography::WINDOW);
+        settle(&mut rt);
+        let mono_x = element(&rt, "note-edit").caret.expect("the fence's caret shows")[0];
+
+        assert!(
+            mono_x > prose_x + 10.0,
+            "the fence's source edits in the mono: its caret sits at {mono_x}, the prose's at {prose_x}"
+        );
+    }
+
+    /// Nothing overflows at the minimum window (ticket 09): the status line spans it whole,
+    /// the note column shrinks edge to edge, and the Palette and the All Notes list fit inside
+    /// it — no clipped chrome on any surface.
+    #[test]
+    fn every_surface_fits_the_minimum_window() {
+        let (w, h) = typography::MIN_WINDOW;
+        let dir = TempDir::new().unwrap();
+        seed_notes(&dir, &[("# wax tablets\n\nwipe, write, wipe.\n", unix_now())]);
+        let mut rt = rt_with(State::open(&dir.path().join("notes.db")), (w, h));
+        settle(&mut rt);
+
+        let status = rt.presented("status-line").expect("the status line is presented").0;
+        assert_eq!(status, [0.0, h - STATUS_LINE_HEIGHT, w, STATUS_LINE_HEIGHT], "the status line spans the minimum whole");
+        let blocks = rt.presented("blocks").expect("the note column is presented").0;
+        assert_eq!((blocks[0], blocks[2]), (0.0, w), "the note column shrinks edge to edge");
+
+        let fits = |rect: [f32; 4]| {
+            let [x, y, ew, eh] = rect;
+            x >= 0.0 && y >= 0.0 && x + ew <= w + 0.5 && y + eh <= h + 0.5
+        };
+
+        cmd(&mut rt, 'p');
+        settle(&mut rt);
+        assert!(fits(rt.presented("palette").expect("the Palette is presented").0), "the Palette fits");
+        type_keys(&mut rt, "wax");
+        settle(&mut rt);
+        assert!(fits(rt.presented("palette-row-0").expect("the Palette's first hit is presented").0), "and its hits do");
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+
+        cmd(&mut rt, 'o');
+        settle(&mut rt);
+        assert!(fits(rt.presented("all-notes").expect("the list is presented").0), "the All Notes list fits");
+        assert!(fits(rt.presented("notes-filter").expect("the filter is presented").0), "its filter does");
+        assert!(fits(rt.presented("notes-row-0").expect("the first row is presented").0), "and its rows do");
     }
 }
