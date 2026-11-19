@@ -10,17 +10,33 @@
 //! Tests drive this same app headlessly through Rune's in-test `Runtime`, no display needed
 //! (spec, "Testing Decisions"): assertions read what is on screen and what is in the store,
 //! never view or store internals.
+//!
+//! The status line (GLOSSARY) — Focus mode's one strip of chrome — holds the note's title and
+//! save-state dot at the left, the word count and the `?` hint at the right. The dot is
+//! bright while the buffer holds keystrokes the store does not have, dim once they are
+//! written. `?` toggles the keymap overlay, which lists the fixed keymap verbatim; Esc
+//! closes it.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::tok;
-use rune::{AppSpec, Color, Cx, El, KeyEvent, Key, ScrollSpec, TextEdit, TextStyle, Tx, col, el, text, text_input};
-use tabula_core::{NoteId, SearchHit, Store};
+use rune::{AppSpec, Color, Cx, El, KeyEvent, Key, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
+use tabula_core::{NoteId, SearchHit, Store, derive_title};
 
-/// Focus mode's one strip of permanent chrome: the status line (GLOSSARY). Its contents —
-/// title, save dot, word count — arrive with the status-line ticket.
+/// Focus mode's one strip of permanent chrome: the status line (GLOSSARY). The note's title
+/// and the save-state dot sit at its left end, the word count and the `?` hint at its right,
+/// and nothing else ever (spec, "Status line").
 const STATUS_LINE_HEIGHT: f32 = 28.0;
+
+/// The fixed keymap (spec, "Keymap"): small, never remappable, and listed verbatim by the `?`
+/// overlay. Every chord here is one the app handles today; later tickets append theirs here.
+const KEYMAP: &[(&str, &str)] = &[
+    ("Ctrl+P", "open the Palette"),
+    ("Ctrl+S", "save the note now"),
+    ("?", "toggle this keymap"),
+    ("Esc", "close the Palette or this overlay"),
+];
 
 /// Seconds of typing stillness before autosave writes the note (spec, "Autosave": debounced
 /// after typing stops). `Ctrl+S` writes now; the session's end writes whatever is left.
@@ -32,6 +48,11 @@ const PALETTE_LIMIT: usize = 8;
 /// The note surface's prose. Deliberate typography is its own ticket; this is the working set.
 fn note_style() -> TextStyle {
     TextStyle::new(15.0, 400.0).lh(24.0)
+}
+
+/// The status line's type: one quiet size for every piece of chrome it holds.
+fn status_style() -> TextStyle {
+    TextStyle::new(12.0, 400.0)
 }
 
 /// Focus mode's state: the note being written, the store it autosaves into, and the Palette
@@ -49,6 +70,8 @@ struct State {
     dirty_since: Option<f64>,
     /// The Palette (GLOSSARY) while open.
     palette: Option<Palette>,
+    /// The `?` keymap overlay while open.
+    overlay: bool,
 }
 
 /// The fuzzy finder while open: the query being typed and the hits it ranks, with the
@@ -76,6 +99,7 @@ impl State {
             dirty: false,
             dirty_since: None,
             palette: None,
+            overlay: false,
         }
     }
 
@@ -97,6 +121,18 @@ impl State {
         }
         self.dirty = false;
         self.dirty_since = None;
+    }
+
+    /// Opens the keymap overlay over the note: the note yields focus, and `?` or Esc closes.
+    fn open_overlay(&mut self) {
+        self.edit.focused = false;
+        self.overlay = true;
+    }
+
+    /// Closes the keymap overlay and puts the caret back in the note.
+    fn close_overlay(&mut self) {
+        self.overlay = false;
+        self.edit.focused = true;
     }
 
     /// Opens the Palette over the note: fresh query, focus in it, nothing listed until the
@@ -213,7 +249,16 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             s.dirty = true;
         })
         // Every edit — typing, IME, undo, redo — leaves the buffer ahead of the store.
-        .on_input_change(|s: &mut State, _| s.dirty = true);
+        .on_input_change(|s: &mut State, _| s.dirty = true)
+        // `?` is the keymap's one plain key (spec, "Keymap"): it opens the keymap overlay
+        // instead of typing, so the note never receives it.
+        .on_input_key(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| match &ev.key {
+            Key::Text(t) if t.as_str() == "?" => {
+                s.open_overlay();
+                true
+            }
+            _ => false,
+        });
 
     let note = col()
         .key("note")
@@ -224,7 +269,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .scroll(ScrollSpec { stick_bottom: false })
         .child(col().w_full().px(24.0).py(20.0).child(field));
 
-    let status_line = el().key("status-line").w_full().h(STATUS_LINE_HEIGHT).fill(t.card);
+    let status = status_line(s, &t);
 
     let mut focus = col()
         .key("focus-mode")
@@ -232,11 +277,124 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .h_full()
         .fill(t.bg)
         .child(note)
-        .child(status_line);
+        .child(status);
     if let Some(p) = &s.palette {
         focus = focus.child(palette_overlay(p, &t));
     }
+    if s.overlay {
+        focus = focus.child(keymap_overlay(&t));
+    }
     focus
+}
+
+/// The status line (GLOSSARY): the note's title and save-state dot at the left end, the word
+/// count and the `?` hint at the right, nothing else. The dot is bright while the buffer
+/// holds keystrokes the store does not have, dim once they are written (spec, "Status line").
+fn status_line(s: &State, t: &tok::Theme) -> El {
+    let title = derive_title(&s.edit.text);
+    let shown = if title.is_empty() { "untitled" } else { title.as_str() };
+    let words = s.edit.text.split_whitespace().count();
+
+    // The title's element shrinks below its text's width and cuts with an ellipsis, so a long
+    // title never pushes the word count off the window.
+    let left = row()
+        .key("status-left")
+        .gap(8.0)
+        .center_y()
+        .shrink()
+        .child(
+            el()
+                .key("save-dot")
+                .w(8.0)
+                .h(8.0)
+                .radius(4.0)
+                .fill(if s.dirty { t.text } else { t.text_secondary }),
+        )
+        .child(
+            text(shown)
+                .key("status-title")
+                .font(status_style())
+                .color(t.text_secondary)
+                .mr(12.0)
+                .truncate(),
+        );
+
+    let right = row()
+        .key("status-right")
+        .gap(10.0)
+        .center_y()
+        .child(
+            text(format!("{words} words"))
+                .key("status-words")
+                .font(status_style())
+                .color(t.text_secondary),
+        )
+        .child(
+            // The `?` hint presses like the key it names: it opens the keymap overlay.
+            el()
+                .key("keymap-hint")
+                .role("button")
+                .label("Open the keymap overlay")
+                .radius(4.0)
+                .border(1.0, t.card_border)
+                .px(5.0)
+                .center_y()
+                .on_press(|s: &mut State| s.open_overlay())
+                .child(text("?").font(status_style()).color(t.text_secondary)),
+        );
+
+    el()
+        .key("status-line")
+        .role("status")
+        .w_full()
+        .h(STATUS_LINE_HEIGHT)
+        .fill(t.card)
+        .px(12.0)
+        .justify_between()
+        .center_y()
+        .child(left)
+        .child(right)
+}
+
+/// The `?` overlay: the fixed keymap (spec, "Keymap"), listed verbatim from [`KEYMAP`] so the
+/// overlay can never drift from what the app does. `?` toggles it, Esc closes it, and while it
+/// is open no other chord acts.
+fn keymap_overlay(t: &tok::Theme) -> El {
+    let rows = KEYMAP.iter().enumerate().map(|(i, (chord, what))| {
+        row()
+            .key(format!("keymap-row-{i}"))
+            .gap(12.0)
+            .py(2.0)
+            .child(
+                text(*chord)
+                    .key(format!("keymap-chord-{i}"))
+                    .font(status_style())
+                    .color(t.text)
+                    .min_w(64.0),
+            )
+            .child(
+                text(*what)
+                    .key(format!("keymap-what-{i}"))
+                    .font(status_style())
+                    .color(t.text_secondary),
+            )
+    });
+
+    col()
+        .key("keymap-overlay")
+        .role("dialog")
+        .label("Keymap")
+        .pin(Some(40.0), Some(36.0), Some(40.0), None)
+        .fill(t.card)
+        .radius(8.0)
+        .border(1.0, t.card_border)
+        .shadow(3.0, 16.0, t.shadow)
+        .modal(true, |s: &mut State| s.close_overlay())
+        .py(10.0)
+        .px(14.0)
+        .gap(4.0)
+        .child(text("keymap").font(status_style()).color(t.text))
+        .children(rows)
 }
 
 /// The Palette (GLOSSARY): a query field on top, its ranked hits under it, pinned over the
@@ -322,23 +480,39 @@ fn palette_overlay(p: &Palette, t: &tok::Theme) -> El {
 }
 
 /// The autosave pump, run at the start of every frame: a change's first frame starts the
-/// debounce, a wake lands the frame that writes it. Saving changes nothing the view reads, so
-/// the frame re-renders for nothing here.
+/// debounce, a wake lands the frame that writes it. A save dims the status line's save dot,
+/// so the frame it lands in re-renders; a still-waiting one changes nothing the view reads.
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.dirty && s.dirty_since.is_none() {
         s.dirty_since = Some(now);
     }
     match s.dirty_since {
-        Some(since) if now - since >= AUTOSAVE_DEBOUNCE => s.save(),
-        Some(since) => tx.wake_at(since + AUTOSAVE_DEBOUNCE),
-        None => {}
+        Some(since) if now - since >= AUTOSAVE_DEBOUNCE => {
+            s.save();
+            true
+        }
+        Some(since) => {
+            tx.wake_at(since + AUTOSAVE_DEBOUNCE);
+            false
+        }
+        None => false,
     }
-    false
 }
 
-/// Keys the focused field passed on: the Palette chord, the forced save, and Esc for a Palette
-/// that somehow outlived its own modal dismissal.
+/// Keys the focused field passed on: the Palette chord, the forced save, `?` while the
+/// overlay holds focus away from every field (its own toggle), and Esc for a Palette that
+/// somehow outlived its own modal dismissal. While the overlay is open it is the one thing on
+/// screen: no other chord acts until `?` or Esc closes it.
 fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if s.overlay {
+        return match &ev.key {
+            Key::Text(t) if t.as_str() == "?" => {
+                s.close_overlay();
+                true
+            }
+            _ => false,
+        };
+    }
     match &ev.key {
         Key::Command('p') => {
             s.open_palette();
@@ -346,6 +520,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         Key::Command('s') => {
             s.save();
+            true
+        }
+        Key::Text(t) if t.as_str() == "?" => {
+            s.open_overlay();
             true
         }
         Key::Escape if s.palette.is_some() => {
@@ -380,6 +558,28 @@ const SCENES: &[(&str, fn(&mut State))] = &[
             p.query.replace_text("wax");
         }
         s.refresh_palette();
+    }),
+    // The status line's three looks. `--at 0.4` keeps the dirty scenes inside the 0.5 s
+    // autosave debounce, so the dot is still bright when the frame is taken.
+    ("status-dirty", |s| {
+        s.edit.replace_text("# wax tablets\n\nwipe, write, wipe.\n");
+        s.dirty = true;
+        s.dirty_since = None;
+    }),
+    ("status-flushed", |s| {
+        s.edit.replace_text("# wax tablets\n\nwipe, write, wipe.\n");
+        s.save();
+    }),
+    ("status-long-title", |s| {
+        s.edit.replace_text(
+            "a note whose first line runs on and on far past the width of the window, longer than the status line has any room for, so the title has to be cut\n\nbody\n",
+        );
+        s.dirty = true;
+        s.dirty_since = None;
+    }),
+    ("keymap", |s| {
+        s.edit.replace_text("# wax tablets\n\nwipe, write, wipe.\n");
+        s.open_overlay();
     }),
 ];
 
@@ -593,5 +793,139 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("palette").is_none(), "the click opened the note and closed the Palette");
         assert_eq!(note_text(&rt), "# wax\n", "the clicked hit's note is the one open");
+    }
+
+    /// The status line shows the title and save dot at its left, the word count and the `?`
+    /// hint at its right, and nothing else: a blank note reads "untitled" with zero words.
+    #[test]
+    fn the_status_line_shows_title_save_dot_word_count_and_hint() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+
+        assert_eq!(element(&rt, "status-title").text.as_deref(), Some("untitled"), "a blank note is untitled");
+        assert_eq!(element(&rt, "status-words").text.as_deref(), Some("0 words"));
+        assert!(rt.find("keymap-hint").is_some(), "the ? hint sits at the right end");
+
+        type_keys(&mut rt, "# wax tablets\n\nwipe, write, wipe.\n");
+        assert_eq!(
+            element(&rt, "status-title").text.as_deref(),
+            Some("wax tablets"),
+            "the title derives from the note's first line, heading markers stripped"
+        );
+        assert_eq!(element(&rt, "status-words").text.as_deref(), Some("6 words"));
+    }
+
+    /// The save dot is bright while the buffer holds unsaved keystrokes and dims again once
+    /// they are written, as typing happens.
+    #[test]
+    fn the_save_dot_is_bright_while_dirty_and_dims_once_flushed() {
+        let dir = TempDir::new().unwrap();
+        let t = tok::theme(true);
+        let mut rt = rt_over(&dir);
+        assert_eq!(element(&rt, "save-dot").fill, t.text_secondary, "a fresh note is clean: the dot is dim");
+
+        type_keys(&mut rt, "a thought");
+        rt.frame(0.1); // still inside the debounce
+        assert_eq!(element(&rt, "save-dot").fill, t.text, "unsaved keystrokes make the dot bright");
+
+        rt.frame(AUTOSAVE_DEBOUNCE + 0.1);
+        assert_eq!(element(&rt, "save-dot").fill, t.text_secondary, "the debounced write dims it again");
+    }
+
+    /// A title longer than the status line's room is cut with an ellipsis, and the word count
+    /// keeps its place at the right edge.
+    #[test]
+    fn a_long_title_is_cut_not_pushed_off_the_window() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        let long = "a note whose first line runs on and on far past the width of the window, longer than the status line has any room for, so the title must be cut";
+        type_keys(&mut rt, long);
+
+        let [x, _, w, _] = rt.presented("status-title").expect("the title is presented").0;
+        let [wx, _, ww, _] = rt.presented("status-words").expect("the word count is presented").0;
+        assert!(w > 0.0, "the title keeps the room it has");
+        assert!(x + w <= wx + 0.5, "the cut title never reaches the word count");
+        assert!(wx + ww <= 640.0 - 12.0, "the word count keeps its place at the right edge");
+        assert_eq!(
+            element(&rt, "status-title").text.as_deref(),
+            Some(long),
+            "the authored string survives the cut"
+        );
+    }
+
+    /// `?` toggles the keymap overlay without typing into the note, and Esc closes it; the
+    /// caret returns to the note either way.
+    #[test]
+    fn question_toggles_the_keymap_overlay_and_esc_closes_it() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        type_keys(&mut rt, "hi");
+
+        rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("keymap-overlay").is_some(), "? opens the keymap overlay");
+        assert_eq!(note_text(&rt), "hi", "the ? never lands in the note");
+
+        rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("keymap-overlay").is_none(), "? again closes it");
+        type_keys(&mut rt, "!");
+        assert_eq!(note_text(&rt), "hi!", "the caret is back in the note");
+
+        rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("keymap-overlay").is_none(), "Esc closes the overlay");
+        type_keys(&mut rt, ".");
+        assert_eq!(note_text(&rt), "hi!.", "and the caret returns to the note");
+    }
+
+    /// The overlay lists the shipped keymap verbatim — every chord the app handles, and
+    /// nothing beyond it.
+    #[test]
+    fn the_overlay_lists_the_shipped_keymap_verbatim() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+
+        for (i, (chord, what)) in KEYMAP.iter().enumerate() {
+            assert_eq!(
+                element(&rt, &format!("keymap-chord-{i}")).text.as_deref(),
+                Some(*chord),
+                "row {i} shows the chord"
+            );
+            assert_eq!(
+                element(&rt, &format!("keymap-what-{i}")).text.as_deref(),
+                Some(*what),
+                "row {i} says what the chord does"
+            );
+        }
+        assert!(
+            rt.find(&format!("keymap-row-{}", KEYMAP.len())).is_none(),
+            "the overlay lists nothing beyond the shipped keymap"
+        );
+    }
+
+    /// While the Palette is open, `?` is just a search character: it types into the query.
+    #[test]
+    fn question_types_into_the_palette_query_like_any_search_character() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        cmd(&mut rt, 'p');
+        type_keys(&mut rt, "?");
+        assert!(rt.find("keymap-overlay").is_none(), "the Palette keeps the keypress");
+        assert_eq!(element(&rt, "palette-query").text.as_deref(), Some("?"));
+    }
+
+    /// Pressing the `?` hint on the status line opens the overlay, like the key it names.
+    #[test]
+    fn pressing_the_hint_opens_the_overlay() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        let (x, y) = rt.find("keymap-hint").expect("the hint is on screen");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("keymap-overlay").is_some(), "pressing the ? hint opens the keymap overlay");
+
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("keymap-overlay").is_none(), "Esc still closes it");
     }
 }
