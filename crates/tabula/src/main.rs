@@ -43,11 +43,15 @@
 //! written. `?` toggles the keymap overlay, which lists the fixed keymap verbatim; Esc
 //! closes it.
 
-//! The theme (ticket 08) is gruvbox dark, pure data (spec, "Themes"): a named three-colour
-//! seed — background, foreground, accent — that the kit derives every token from, so editor
-//! text and background, markdown elements including code syntax colours, the Palette, the All
-//! Notes list, the status line and the overlays all carry one palette, and no colour is
-//! hard-coded outside the theme definition ([`crate::theme`]).
+//! The themes (ticket 11) are a gallery of six dark palettes — gruvbox, catppuccin-mocha,
+//! nord, tokyo-night, dracula, rose-pine — pure data (spec, "Themes"): each a named
+//! three-colour seed — background, foreground, accent — that the kit derives every token
+//! from, so editor text and background, markdown elements including code syntax colours, the
+//! Palette, the All Notes list, the Outline pane, the status line and the overlays all carry
+//! one palette, and no colour is hard-coded outside the theme definitions
+//! ([`crate::theme`]). `Ctrl+T` picks the theme: the gallery lists — each theme its name and
+//! its three colours — the choice applies the same frame, and the app config under the XDG
+//! config home ([`crate::config`]) remembers it across launches.
 //!
 //! The typography (ticket 09) is deliberate, pure data too ([`crate::typography`]): the
 //! prose sans is Inter and the code mono IBM Plex Mono, the four faces embedded so the app
@@ -65,9 +69,11 @@ use rune_kit::Kit;
 use tabula_core::file_mode;
 use tabula_core::{Block, ListedNote, NoteId, SearchHit, Store, derive_title, ends_in_open_fence, headings, merge_blocks, relative_date, split_blocks};
 
+mod config;
 mod theme;
 mod typography;
 
+use theme::ThemeId;
 use typography::{note_style, status_style};
 
 /// Focus mode's one strip of permanent chrome: the status line (GLOSSARY). The note's title
@@ -81,10 +87,11 @@ const KEYMAP: &[(&str, &str)] = &[
     ("Ctrl+P", "open the Palette"),
     ("Ctrl+O", "open the All Notes list"),
     ("Ctrl+Shift+O", "toggle the Outline pane"),
+    ("Ctrl+T", "pick the theme"),
     ("Ctrl+S", "save the note now"),
     ("Ctrl+Z", "undo the last edit"),
     ("?", "toggle this keymap"),
-    ("Esc", "close the Palette, the All Notes list, the Outline pane or this overlay"),
+    ("Esc", "close the Palette, the All Notes list, the theme picker, the Outline pane or this overlay"),
 ];
 
 /// Seconds of typing stillness before autosave writes the note (spec, "Autosave": debounced
@@ -160,6 +167,15 @@ struct State {
     overlay: bool,
     /// The Outline pane (GLOSSARY) while open: `Ctrl+Shift+O` toggles it, Esc closes it.
     outline: bool,
+    /// The theme every surface carries (ticket 11): pure data ([`crate::theme`]) — the
+    /// picker's choice, and the app config's memory of it.
+    theme: ThemeId,
+    /// Where the theme choice persists: the app config under the XDG config home — app
+    /// configuration, not note data, so ADR-0001's single-store promise holds (spec,
+    /// "Themes").
+    config_path: PathBuf,
+    /// The theme picker (`Ctrl+T`) while open.
+    theme_picker: Option<ThemePicker>,
     /// Whole-note snapshots the block-level operations (split, merge, delete) left behind,
     /// one per operation, undone and redone at the app level.
     undo: Vec<Snapshot>,
@@ -182,6 +198,12 @@ struct Palette {
 struct AllNotes {
     query: TextEdit,
     rows: Vec<ListedNote>,
+    selected: usize,
+}
+
+/// The theme picker while open (ticket 11): the keyboard-chosen gallery row. The gallery
+/// itself is data ([`crate::theme`]); the picker only remembers where the choice sits.
+struct ThemePicker {
     selected: usize,
 }
 
@@ -228,6 +250,12 @@ impl State {
             all_notes: None,
             overlay: false,
             outline: false,
+            theme: ThemeId::default(),
+            // The throwaway config every session state starts with: only `init` adopts the
+            // real app config, so a state built any other way — a test session, a headless
+            // scene — never reads or writes the user's choice.
+            config_path: std::env::temp_dir().join(format!("tabula-session-{}.config", std::process::id())),
+            theme_picker: None,
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -585,6 +613,58 @@ impl State {
         self.open_note(id);
         self.close_all_notes();
     }
+
+    /// Adopts the app config at `path` (spec, "Themes"): the theme it names is the one the
+    /// app opens with — the shipped default when it names nothing — and later theme choices
+    /// persist there. `init` runs this at every launch; a config that will not read changes
+    /// nothing (ticket 11's third box).
+    fn adopt_config(mut self, path: &Path) -> Self {
+        self.config_path = path.to_owned();
+        if let Some(id) = config::load(path) {
+            self.theme = id;
+        }
+        self
+    }
+
+    /// Opens the theme picker over the note (ticket 11): the gallery's six themes listed, the
+    /// active one's row chosen, focus out of the note, and any open Palette closed — the
+    /// picker is the one surface, not a stack.
+    fn open_theme_picker(&mut self) {
+        self.palette = None;
+        self.edit.focused = false;
+        self.theme_picker = Some(ThemePicker { selected: self.theme.position() });
+    }
+
+    /// Closes the theme picker and puts the caret back in the note, the theme where it was.
+    fn close_theme_picker(&mut self) {
+        self.theme_picker = None;
+        self.edit.focused = true;
+    }
+
+    /// Applies theme `id` at once (ticket 11's second box): every surface re-themes the same
+    /// frame — the view reads the state's theme, nothing is cached — the choice is written to
+    /// the app config for the next launch, and the picker closes.
+    fn apply_theme(&mut self, id: ThemeId) {
+        self.theme = id;
+        if let Err(e) = config::save(&self.config_path, id) {
+            eprintln!("tabula: saving the chosen theme failed: {e}");
+        }
+        self.close_theme_picker();
+    }
+
+    /// Applies the gallery row the click (or Enter's choice) landed on.
+    fn choose_theme_at(&mut self, i: usize) {
+        if let Some(id) = theme::ALL.get(i) {
+            self.apply_theme(*id);
+        }
+    }
+
+    /// Moves the keyboard's choice through the gallery, wrapping at both ends.
+    fn move_theme_selection(&mut self, step: isize) {
+        let Some(p) = self.theme_picker.as_mut() else { return };
+        let len = theme::ALL.len() as isize;
+        p.selected = (p.selected as isize + step).rem_euclid(len) as usize;
+    }
 }
 
 impl Drop for State {
@@ -648,12 +728,14 @@ fn mode_from_env() -> Mode {
 
 /// Every launch's state: the store's blank Focus-mode note, or — when a path argument opened
 /// File mode — that file's source in the buffer. A file that vanished between the launch's
-/// check and now is the same clean error it was then.
+/// check and now is the same clean error it was then. Either way the launch adopts the app
+/// config: the theme it remembers is the one the surfaces open with (ticket 11).
 fn init() -> State {
+    let config = config_path();
     match mode_from_env() {
-        Mode::Store => State::open(&store_path()),
+        Mode::Store => State::open(&store_path()).adopt_config(&config),
         Mode::File(path) => match State::open_file(&path, &store_path()) {
-            Ok(state) => state,
+            Ok(state) => state.adopt_config(&config),
             Err(e) => fail_to_open(&path, &e),
         },
     }
@@ -681,13 +763,29 @@ fn store_path() -> PathBuf {
     }
 }
 
+/// Where the app config lives (spec, Themes decision: a small app config under the XDG
+/// config home — app configuration, not note data, so ADR-0001's single-store promise
+/// holds). Headless tooling runs get a throwaway beside their throwaway store, so no golden
+/// or scripted run ever reads or writes the real choice.
+fn config_path() -> PathBuf {
+    if rune::tooling::is_headless() {
+        std::env::temp_dir().join(format!("tabula-tooling-{}.config", std::process::id()))
+    } else {
+        let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| {
+            let home = std::env::var_os("HOME").expect("$HOME names the config home's fallback");
+            PathBuf::from(home).join(".config")
+        });
+        config.join("tabula").join("config")
+    }
+}
+
 /// Focus mode's whole view: the note's blocks (the focused one's raw-source editor among
 /// rendered ones), the status-line strip, the Outline pane beside the note while it is open,
-/// and — while they are open — the Palette or the keymap overlay pinned over them. Every
-/// colour on every surface comes from the active theme's kit (ticket 08) — the view names
-/// tokens, never colours.
+/// and — while they are open — the Palette, the theme picker or the keymap overlay pinned over
+/// them. Every colour on every surface comes from the state's theme's kit (tickets 08 and 11)
+/// — the view names tokens, never colours, and the theme is data the picker swaps.
 fn view(s: &State, _: &mut Cx<State>) -> El {
-    let kit = theme::active().kit();
+    let kit = s.theme.kit();
     if let Some(n) = &s.all_notes {
         return all_notes_surface(n, &kit);
     }
@@ -784,6 +882,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .child(status);
     if let Some(p) = &s.palette {
         focus = focus.child(palette_overlay(p, &kit));
+    }
+    if let Some(p) = &s.theme_picker {
+        focus = focus.child(theme_picker_overlay(p, &kit));
     }
     if s.overlay {
         focus = focus.child(keymap_overlay(&kit));
@@ -1152,6 +1253,75 @@ fn palette_overlay(p: &Palette, kit: &Kit) -> El {
     )
 }
 
+/// The theme picker (ticket 11): the gallery's six dark themes as a pinned modal — each row a
+/// theme's name with its three seed colours as swatches, the active theme's row chosen the
+/// moment the picker opens. Up and Down move the choice, Enter or a click applies the chosen
+/// theme at once (every surface re-themes the same frame, and the app config remembers the
+/// choice for the next launch), and Esc closes without changing anything. The overlay's own
+/// chrome carries the theme being left, exactly as every surface does.
+fn theme_picker_overlay(p: &ThemePicker, kit: &Kit) -> El {
+    let rows = theme::ALL.iter().enumerate().map(|(i, id)| {
+        let seed = id.theme().seed;
+        row()
+            .key(format!("theme-row-{i}"))
+            .role("option")
+            .label(id.name())
+            .w_full()
+            .px(12.0)
+            .py(6.0)
+            .gap(10.0)
+            .center_y()
+            .radius(6.0)
+            // The chosen row's fill is the theme's hover state, as the Palette's chosen hit.
+            .fill(if i == p.selected { kit.c.hover } else { Color::TRANSPARENT })
+            .on_press_tx(move |s: &mut State, _| s.choose_theme_at(i))
+            // The gallery row shows its palette the way the theme data spells it: the
+            // background, the ink and the accent as swatches, the name beside them.
+            .child(el().key(format!("theme-swatch-bg-{i}")).size(12.0, 12.0).radius(6.0).fill(seed.bg))
+            .child(el().key(format!("theme-swatch-fg-{i}")).size(12.0, 12.0).radius(6.0).fill(seed.fg))
+            .child(
+                el()
+                    .key(format!("theme-swatch-accent-{i}"))
+                    .size(12.0, 12.0)
+                    .radius(6.0)
+                    .border(1.0, kit.c.border_muted)
+                    .fill(seed.accent),
+            )
+            .child(
+                text(id.name())
+                    .key(format!("theme-name-{i}"))
+                    .font(status_style())
+                    .color(if i == p.selected { kit.c.text_base } else { kit.c.text_muted }),
+            )
+    });
+
+    kit.elevate(
+        col()
+            .key("theme-picker")
+            .role("dialog")
+            .label("Themes")
+            .pin(Some(40.0), Some(36.0), Some(40.0), None)
+            .fill(kit.c.layer_02)
+            .radius(8.0)
+            .border(1.0, kit.c.border_base)
+            .modal(true, |s: &mut State| s.close_theme_picker())
+            .py(10.0)
+            .child(col().px(12.0).child(text("themes").font(status_style()).color(kit.c.text_base)))
+            .child(
+                col()
+                    .key("theme-rows")
+                    .role("listbox")
+                    .label("Themes")
+                    .pt(8.0)
+                    .px(6.0)
+                    .pb(4.0)
+                    .gap(2.0)
+                    .children(rows),
+            ),
+        &kit.elevation.overlay,
+    )
+}
+
 /// The All Notes list (GLOSSARY): the browsable list of every note, full-window over the
 /// note — the filter box at the top, every note recent first under it, each row showing its
 /// note's title, relative date, snippet and tags. It is a modal: Esc returns to the note
@@ -1333,6 +1503,32 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             _ => false,
         };
     }
+    // The theme picker is the surface while it is open (ticket 11): the note's editor holds
+    // no focus, so the arrows and Enter arrive here — Up and Down move the chosen theme, Enter
+    // applies it at once, Esc closes without changing anything (the modal's own dismissal
+    // runs the same close), and no other chord acts until it is closed.
+    if s.theme_picker.is_some() {
+        return match &ev.key {
+            Key::Up => {
+                s.move_theme_selection(-1);
+                true
+            }
+            Key::Down => {
+                s.move_theme_selection(1);
+                true
+            }
+            Key::Enter => {
+                let i = s.theme_picker.as_ref().expect("the picker just held the choice").selected;
+                s.choose_theme_at(i);
+                true
+            }
+            Key::Escape => {
+                s.close_theme_picker();
+                true
+            }
+            _ => false,
+        };
+    }
     match &ev.key {
         Key::Command('p') => {
             s.open_palette();
@@ -1344,6 +1540,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         Key::Command('o') => {
             s.open_all_notes();
+            true
+        }
+        Key::Command('t') => {
+            s.open_theme_picker();
             true
         }
         Key::Command('s') => {
@@ -1538,7 +1738,30 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.load_source("ships after dark keep their own weather.\n");
         s.outline = true;
     }),
+    // Ticket 11's gallery goldens: the mixed note — every construct one surface holds — under
+    // each of the six dark themes, the cursor mid-note as the inline scene leaves it. One
+    // representative surface (the ticket's box), six palettes.
+    ("theme-gruvbox", |s| gallery_scene(s, ThemeId::Gruvbox)),
+    ("theme-catppuccin-mocha", |s| gallery_scene(s, ThemeId::CatppuccinMocha)),
+    ("theme-nord", |s| gallery_scene(s, ThemeId::Nord)),
+    ("theme-tokyo-night", |s| gallery_scene(s, ThemeId::TokyoNight)),
+    ("theme-dracula", |s| gallery_scene(s, ThemeId::Dracula)),
+    ("theme-rose-pine", |s| gallery_scene(s, ThemeId::RosePine)),
+    // The picker itself, the one new surface of the ticket: the gallery over the gruvbox note,
+    // the active theme's row chosen.
+    ("theme-picker", |s| {
+        gallery_scene(s, ThemeId::Gruvbox);
+        s.open_theme_picker();
+    }),
 ];
+
+/// One gallery scene's body: the mixed note under theme `id`, the cursor mid-note as the
+/// inline scene leaves it — the representative surface each theme's golden renders.
+fn gallery_scene(s: &mut State, id: ThemeId) {
+    s.theme = id;
+    s.load_source(MIXED_NOTE);
+    s.focus_block(1, s.blocks[1].content.len());
+}
 
 fn main() {
     // A path argument that will not read is answered here, before any window exists: the
@@ -1618,7 +1841,7 @@ mod tests {
     /// same `for_blend` the kit itself runs under, so the expected fill is exactly the one on
     /// screen (rune-core `theme.rs`, "Tokens resolve for the blend mode of the window").
     fn blended_hover(rt: &Runtime<State>) -> rune::Color {
-        rune::theme::with_blend(rt.srgb_blend(), || crate::theme::active().kit().c.hover)
+        rune::theme::with_blend(rt.srgb_blend(), || rt.state.theme.kit().c.hover)
     }
 
     /// Whether some element on screen has role `role` and shows `text`.
@@ -1841,8 +2064,8 @@ mod tests {
     #[test]
     fn the_save_dot_is_bright_while_dirty_and_dims_once_flushed() {
         let dir = TempDir::new().unwrap();
-        let kit = crate::theme::active().kit();
         let mut rt = rt_over(&dir);
+        let kit = rt.state.theme.kit();
         assert_eq!(element(&rt, "save-dot").fill, kit.c.text_muted, "a fresh note is clean: the dot is dim");
 
         type_keys(&mut rt, "a thought");
@@ -1858,8 +2081,8 @@ mod tests {
     /// frame painted, and none of them is the framework's neutral default.
     #[test]
     fn every_surface_reads_the_active_palette() {
-        let kit = crate::theme::active().kit();
         let rt = rt_over(&TempDir::new().unwrap());
+        let kit = rt.state.theme.kit();
 
         // The note surface and the window behind it are the theme's background.
         assert_eq!(element(&rt, "focus-mode").fill, kit.c.bg_base, "the window carries the gruvbox background");
@@ -1882,8 +2105,8 @@ mod tests {
     /// note, its chords in the theme's base ink, its explanations muted (ticket 08).
     #[test]
     fn the_keymap_overlay_carries_the_theme() {
-        let kit = crate::theme::active().kit();
         let mut rt = rt_over(&TempDir::new().unwrap());
+        let kit = rt.state.theme.kit();
         rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
         rt.frame(1.0 / 60.0);
 
@@ -1898,8 +2121,8 @@ mod tests {
     /// rendered construct is painted outside the gruvbox palette.
     #[test]
     fn markdown_elements_take_their_colors_from_the_palette() {
-        let kit = crate::theme::active().kit();
         let mut rt = rt_over_source(&TempDir::new().unwrap(), MIXED_NOTE);
+        let kit = rt.state.theme.kit();
         settle(&mut rt);
 
         let prose = info_of(&rt, "text", "ships after dark keep their own weather.");
@@ -3323,5 +3546,209 @@ mod tests {
             Some("toggle the Outline pane"),
             "and says what it does"
         );
+    }
+
+    /// Ticket 11's picker box, the keyboard half: Ctrl+T opens the gallery — six themes, each
+    /// row its name and its three colours, the active theme's row chosen — Up and Down move
+    /// the choice, wrapping at both ends, Esc closes without changing anything, and Enter
+    /// applies the chosen theme at once.
+    #[test]
+    fn ctrl_t_opens_the_picker_the_arrows_move_and_esc_closes() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+
+        cmd(&mut rt, 't');
+        assert!(rt.find("theme-picker").is_some(), "Ctrl+T opens the theme picker");
+        assert_eq!(note_text(&rt), "", "the chord never lands in the note");
+        for (i, id) in theme::ALL.iter().enumerate() {
+            assert_eq!(element(&rt, &format!("theme-row-{i}")).label.as_deref(), Some(id.name()), "row {i} is {}", id.name());
+            assert_eq!(element(&rt, &format!("theme-name-{i}")).text.as_deref(), Some(id.name()));
+        }
+        assert!(rt.find("theme-row-6").is_none(), "the gallery lists exactly the six themes");
+
+        // The active theme's row is the chosen one the moment the picker opens.
+        settle(&mut rt);
+        let hover = blended_hover(&rt);
+        assert_eq!(element(&rt, "theme-row-0").fill, hover, "the gruvbox row is chosen, it being the active theme");
+        assert_eq!(element(&rt, "theme-row-1").fill, Color::TRANSPARENT, "no other row is");
+
+        // Up and Down move the choice, wrapping at both ends.
+        press(&mut rt, Key::Up);
+        settle(&mut rt);
+        assert_eq!(element(&rt, "theme-row-5").fill, hover, "Up wraps the choice to the last theme");
+        press(&mut rt, Key::Down);
+        settle(&mut rt);
+        assert_eq!(element(&rt, "theme-row-0").fill, hover, "Down wraps it back to the first");
+
+        // Esc closes without changing anything: the theme is the gruvbox it was, and the
+        // caret is back in the note.
+        press(&mut rt, Key::Escape);
+        assert!(rt.find("theme-picker").is_none(), "Esc closes the picker");
+        assert_eq!(rt.state.theme, ThemeId::Gruvbox, "Esc changed no theme");
+        assert_eq!(element(&rt, "focus-mode").fill, ThemeId::Gruvbox.kit().c.bg_base, "the surface is gruvbox still");
+        type_keys(&mut rt, "!");
+        assert_eq!(note_text(&rt), "!", "the caret is back in the note");
+
+        // Enter applies the keyboard-chosen theme at once and closes. The fills spring from
+        // the old palette to the new one, so the asserts read them once settled — the theme
+        // itself is the same-frame fact.
+        cmd(&mut rt, 't');
+        press(&mut rt, Key::Down);
+        press(&mut rt, Key::Enter);
+        assert!(rt.find("theme-picker").is_none(), "Enter closes the picker");
+        assert_eq!(rt.state.theme, ThemeId::CatppuccinMocha, "Enter applied the chosen theme");
+        settle(&mut rt);
+        let kit = ThemeId::CatppuccinMocha.kit();
+        assert_eq!(element(&rt, "focus-mode").fill, kit.c.bg_base, "the whole window re-themed");
+        assert_eq!(element(&rt, "status-line").fill, kit.c.layer_01, "the status line follows");
+        // The Esc flow left the buffer dirty; flush it, so the dot's two inks are the settled
+        // new theme's own.
+        cmd(&mut rt, 's');
+        settle(&mut rt);
+        assert_eq!(element(&rt, "save-dot").fill, kit.c.text_muted, "the clean dot dims in the new theme's ink");
+    }
+
+    /// A click on a gallery row applies that theme at once — the picker's other hand.
+    #[test]
+    fn a_click_on_a_gallery_row_applies_that_theme() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        cmd(&mut rt, 't');
+        let (x, y) = rt.find("theme-row-2").expect("the nord row is findable");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("theme-picker").is_none(), "the click applied the theme and closed the picker");
+        assert_eq!(rt.state.theme, ThemeId::Nord, "the click applied the chosen theme");
+        settle(&mut rt); // the fills spring to nord's palette
+        let kit = ThemeId::Nord.kit();
+        assert_eq!(element(&rt, "focus-mode").fill, kit.c.bg_base, "the note surface is nord's");
+        type_keys(&mut rt, "hi");
+        assert_eq!(note_text(&rt), "hi", "the caret is back in the note");
+    }
+
+    /// The choice persists across launches (ticket 11's third box): picking a theme writes
+    /// the app config under the path the launch adopts, and the next launch — the same
+    /// adopt-config path `init` takes — opens with that theme on screen.
+    #[test]
+    fn the_choice_persists_across_launches_through_the_app_config() {
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("config");
+
+        // The first session: choose nord through the picker.
+        let mut rt = rt_with(State::open(&dir.path().join("notes.db")).adopt_config(&config), typography::WINDOW);
+        assert_eq!(rt.state.theme, ThemeId::Gruvbox, "a launch with no config opens the default theme");
+        cmd(&mut rt, 't');
+        let (x, y) = rt.find("theme-row-2").expect("the nord row is findable");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        drop(rt); // the session ends
+
+        // The app config holds the choice, spelled the way a hand could read.
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "theme = nord\n");
+
+        // The next launch opens with the remembered theme on screen.
+        let rt = rt_with(State::open(&dir.path().join("notes.db")).adopt_config(&config), typography::WINDOW);
+        assert_eq!(rt.state.theme, ThemeId::Nord, "the launch adopts the config's theme");
+        assert_eq!(
+            element(&rt, "focus-mode").fill,
+            ThemeId::Nord.kit().c.bg_base,
+            "the remembered theme is the one on screen"
+        );
+    }
+
+    /// While the picker is open no other chord acts, and the note behind it is inert until
+    /// Esc returns to it — the same hold the All Notes list keeps (spec: Esc closes overlays).
+    #[test]
+    fn no_chord_opens_another_surface_over_the_picker() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        cmd(&mut rt, 't');
+
+        cmd(&mut rt, 'p');
+        assert!(rt.find("palette").is_none(), "Ctrl+P does not open the Palette over the picker");
+        cmd(&mut rt, 'o');
+        assert!(rt.find("all-notes").is_none(), "nor the All Notes list");
+        rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("keymap-overlay").is_none(), "not even the keymap overlay's key");
+
+        press(&mut rt, Key::Escape);
+        assert!(rt.find("theme-picker").is_none(), "Esc closes the picker");
+        type_keys(&mut rt, "hi");
+        assert_eq!(note_text(&rt), "hi", "and the note is where the caret returns");
+    }
+
+    /// Ticket 11's first box, the breadth half: all six themes apply cleanly to every
+    /// surface — the note and window, the status line, the rendered markdown including code,
+    /// the Palette, the All Notes list, the Outline pane, the keymap overlay and the picker
+    /// itself each read the theme's own kit, and no theme paints the framework's neutral
+    /// default anywhere. (The tofu/clipping half of the box is the goldens' to judge.)
+    #[test]
+    fn all_six_themes_apply_cleanly_to_every_surface() {
+        for id in theme::ALL {
+            let kit = id.kit();
+            let store = Store::open(TempDir::new().unwrap().path().join("notes.db")).unwrap();
+            let mut state = State::over(store, MIXED_NOTE);
+            state.theme = *id;
+            // The cursor in the last block (the rule), so every construct above it renders
+            // formatted — the sweep reads the paragraph's ink.
+            state.focus_block(state.blocks.len() - 1, 0);
+            let mut rt = rt_with(state, typography::WINDOW);
+            settle(&mut rt);
+
+            // The note surface, the window behind it and the status line.
+            assert_eq!(element(&rt, "focus-mode").fill, kit.c.bg_base, "{}: the window carries the theme's background", id.name());
+            assert_eq!(element(&rt, "note").fill, kit.c.bg_base, "{}: and the note surface", id.name());
+            assert_eq!(element(&rt, "status-line").fill, kit.c.layer_01, "{}: the status line lifts the theme's layer", id.name());
+            assert_eq!(element(&rt, "save-dot").fill, kit.c.text_muted, "{}: the clean dot is the theme's muted ink", id.name());
+
+            // The rendered markdown: prose in the theme's base ink, the code fence on its layer.
+            let prose = info_of(&rt, "text", "ships after dark keep their own weather.");
+            assert_eq!(prose.text_color, Some(kit.c.text_base), "{}: prose reads the theme's ink", id.name());
+            let code = rt.elements().into_iter().find(|e| e.role == "code").expect("the fence renders");
+            assert_eq!(code.fill, kit.c.layer_01, "{}: the code fence floats on the theme's layer", id.name());
+
+            // And every surface is the theme's, never the framework's neutral default.
+            assert_ne!(element(&rt, "focus-mode").fill, Kit::neutral(true).c.bg_base, "{}: not the framework's background", id.name());
+            assert_ne!(prose.text_color, Some(rune::tok::theme(true).text), "{}: not the framework's ink", id.name());
+
+            // The chrome surfaces: the Palette, the All Notes list, the Outline pane, the
+            // keymap overlay and the picker itself.
+            cmd(&mut rt, 'p');
+            assert_eq!(element(&rt, "palette").fill, kit.c.layer_02, "{}: the Palette floats the theme's second layer", id.name());
+            press(&mut rt, Key::Escape);
+
+            cmd(&mut rt, 'o');
+            assert_eq!(element(&rt, "all-notes").fill, kit.c.bg_base, "{}: the All Notes list carries the theme's background", id.name());
+            press(&mut rt, Key::Escape);
+
+            rt.key(KeyEvent { key: Key::Command('o'), mods: Mods { shift: true, ..Mods::default() } });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(element(&rt, "outline").fill, kit.c.layer_01, "{}: the Outline pane lifts the theme's layer", id.name());
+            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            rt.frame(1.0 / 60.0);
+
+            rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(element(&rt, "keymap-overlay").fill, kit.c.layer_02, "{}: the keymap overlay floats the theme's second layer", id.name());
+            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            rt.frame(1.0 / 60.0);
+
+            cmd(&mut rt, 't');
+            settle(&mut rt);
+            assert_eq!(element(&rt, "theme-picker").fill, kit.c.layer_02, "{}: the picker floats the theme's second layer", id.name());
+            assert_eq!(element(&rt, &format!("theme-row-{}", id.position())).fill, blended_hover(&rt), "{}: its own row is the chosen one", id.name());
+        }
+    }
+
+    /// The `?` overlay documents the picker's chord (ticket 11's keymap box).
+    #[test]
+    fn the_keymap_overlay_documents_the_theme_picker() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+
+        let i = KEYMAP.iter().position(|(chord, _)| *chord == "Ctrl+T").expect("the shipped keymap holds the picker's chord");
+        assert_eq!(element(&rt, &format!("keymap-chord-{i}")).text.as_deref(), Some("Ctrl+T"), "the overlay lists the picker's chord");
+        assert_eq!(element(&rt, &format!("keymap-what-{i}")).text.as_deref(), Some("pick the theme"), "and says what it does");
     }
 }
