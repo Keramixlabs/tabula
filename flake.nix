@@ -17,6 +17,13 @@
               libxkbcommon
               wayland
             ];
+            # winit dlopens libwayland-client at runtime, and wgpu needs the
+            # Vulkan/EGL loader frontends; this host is NixOS+NVIDIA, so the
+            # actual drivers live in /run/opengl-driver (system, not nixpkgs).
+            shellHook = ''
+              export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.libxkbcommon pkgs.wayland pkgs.libglvnd pkgs.vulkan-loader ]}:/run/opengl-driver/lib:$LD_LIBRARY_PATH"
+              export XDG_DATA_DIRS="/run/opengl-driver/share:$XDG_DATA_DIRS"
+            '';
           };
         });
     };
