@@ -2,6 +2,7 @@
 //! The Rune binary builds on this; everything here is testable as a plain library.
 
 pub mod blocks;
+pub mod file_mode;
 pub mod note;
 pub mod store;
 

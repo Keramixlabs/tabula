@@ -19,6 +19,12 @@
 //! whole-note snapshots over the block model, with the focused block's own typing undoing
 //! first through the editor's history.
 //!
+//! **File mode** (GLOSSARY): `tabula path/to/note.md` opens that file as the buffer instead of
+//! the SQLite store — edits save straight back to the file, atomically and byte for byte,
+//! frontmatter and all, and the store's note rows are never written while the file buffer is
+//! open. The Palette still searches database notes; switching to one flushes the file first
+//! (spec, "File mode"). A path that will not read is a clean error before any window opens.
+//!
 //! Tests drive this same app headlessly through Rune's in-test `Runtime`, no display needed
 //! (spec, "Testing Decisions"): assertions read what is on screen and what is in the store,
 //! never view or store internals.
@@ -35,6 +41,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rune::tok;
 use rune::{AppSpec, Color, Cx, Drag, El, KeyEvent, Key, Phase, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
 use rune_kit::markdown::{Markdown, MarkdownStyle};
+use tabula_core::file_mode;
 use tabula_core::{Block, NoteId, SearchHit, Store, derive_title, ends_in_open_fence, merge_blocks, split_blocks};
 
 /// Focus mode's one strip of permanent chrome: the status line (GLOSSARY). The note's title
@@ -88,6 +95,16 @@ fn status_style() -> TextStyle {
     TextStyle::new(12.0, 400.0)
 }
 
+/// The buffer the open note lives in. Focus mode's every launch opens the SQLite store
+/// (ADR-0001); a path argument opens **File mode** (GLOSSARY) instead, whose saves go to the
+/// file and never to the store's note rows (spec, "File mode").
+enum Buffer {
+    /// The single SQLite store: `None` until the note's first save gives it a row id.
+    Store { note_id: Option<NoteId> },
+    /// The `.md` file given on the command line: saves go to it, atomically and byte for byte.
+    File { path: PathBuf },
+}
+
 /// Focus mode's state: the note's blocks, the one holding the cursor, the store it autosaves
 /// into, and the Palette while it is open. Nothing else is ever on screen.
 struct State {
@@ -99,8 +116,8 @@ struct State {
     /// The focused block's editor, bound to that block's raw source.
     edit: TextEdit,
     store: Store,
-    /// The open note's row id, `None` until the first save gives the note one.
-    note_id: Option<NoteId>,
+    /// Where the open note's saves go (GLOSSARY: File mode).
+    buffer: Buffer,
     /// The buffer holds keystrokes the store does not have yet.
     dirty: bool,
     /// The app-clock seconds (Rune's virtual clock headlessly) the unsaved change landed.
@@ -129,11 +146,21 @@ impl State {
     /// One session's state over the store at `path`: a fresh blank note — one empty block with
     /// the cursor in it, ready to type (spec: "every launch opens a blank note").
     fn open(path: &Path) -> State {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).expect("the store's directory is created");
-        }
-        let store = Store::open(path).expect("the note store opens");
+        let store = open_store_at(path);
         State::over(store, "")
+    }
+
+    /// File mode's session state (GLOSSARY): the `.md` file at `file` is the buffer, its whole
+    /// source read byte for byte. The store still opens — the Palette searches database notes
+    /// over it — but while the file buffer is open, saves go to the file and the store's note
+    /// rows are never written (spec, "File mode"). A path that will not read is an error for
+    /// the caller to surface, never a fabricated buffer.
+    fn open_file(file: &Path, store_path: &Path) -> std::io::Result<State> {
+        let source = file_mode::read_source(file)?;
+        let store = open_store_at(store_path);
+        let mut state = State::over(store, &source);
+        state.buffer = Buffer::File { path: file.to_owned() };
+        Ok(state)
     }
 
     /// State over a store holding the note whose source is `source`: the source splits into
@@ -151,7 +178,7 @@ impl State {
             focused: 0,
             edit,
             store,
-            note_id: None,
+            buffer: Buffer::Store { note_id: None },
             dirty: false,
             dirty_since: None,
             palette: None,
@@ -338,9 +365,11 @@ impl State {
         self.dirty = true;
     }
 
-    /// Writes the buffer to the store if it holds anything new: the note's first save gives it
-    /// a row, every later one updates it in place. Raw source goes in verbatim; the store
-    /// derives title and tags for indexing (ADR-0001).
+    /// Writes the buffer to wherever it lives if it holds anything new: the store's note row
+    /// (the note's first save gives it one, every later one updates it in place — raw source in
+    /// verbatim, title and tags derived for indexing, ADR-0001), or — in File mode (GLOSSARY) —
+    /// the `.md` file itself, atomically and byte for byte, the store's rows untouched (spec,
+    /// "File mode").
     fn save(&mut self) {
         if !self.dirty {
             return;
@@ -348,9 +377,12 @@ impl State {
         self.sync_focused();
         let now = unix_now();
         let source = self.source();
-        let result = match self.note_id {
-            None => self.store.save_note(&source, now).map(|id| self.note_id = Some(id)),
-            Some(id) => self.store.update_note(id, &source, now),
+        let result = match &mut self.buffer {
+            Buffer::Store { note_id } => match note_id {
+                None => self.store.save_note(&source, now).map(|id| *note_id = Some(id)).map_err(|e| e.to_string()),
+                Some(id) => self.store.update_note(*id, &source, now).map_err(|e| e.to_string()),
+            },
+            Buffer::File { path } => file_mode::save_source(path, &source).map_err(|e| e.to_string()),
         };
         if let Err(e) = result {
             eprintln!("tabula: saving the note failed: {e}");
@@ -395,16 +427,22 @@ impl State {
     }
 
     /// Opens the hit the keyboard chose (Enter) and closes the Palette. The note loads split
-    /// into blocks: the first holds the cursor as raw source, the rest render formatted.
+    /// into blocks: the first holds the cursor as raw source, the rest render formatted. In
+    /// File mode (GLOSSARY) the switch flushes the file first — whatever the file buffer holds
+    /// is written to it before a database note takes the surface (ticket 06) — and the buffer
+    /// the switch lands in is the store's.
     fn open_selected(&mut self) {
         let id = {
             let Some(p) = &self.palette else { return };
             let Some(hit) = p.hits.get(p.selected) else { return };
             hit.id
         };
+        if matches!(self.buffer, Buffer::File { .. }) {
+            self.save();
+        }
         let source = self.store.note_source(id).expect("the chosen note reads back");
         self.load_source(&source);
-        self.note_id = Some(id);
+        self.buffer = Buffer::Store { note_id: Some(id) };
         self.dirty = false;
         self.dirty_since = None;
         self.close_palette();
@@ -438,6 +476,16 @@ impl Drop for State {
     }
 }
 
+/// The single note store (ADR-0001) opened — created if absent — at `path`, its directory
+/// made on the way, as every launch needs it: Focus mode's saves go into it, and File mode's
+/// Palette reads database notes out of it.
+fn open_store_at(path: &Path) -> Store {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).expect("the store's directory is created");
+    }
+    Store::open(path).expect("the note store opens")
+}
+
 /// The wall clock in unix seconds: the store's timestamps and the recency clock searches rank
 /// against.
 fn unix_now() -> f64 {
@@ -447,9 +495,55 @@ fn unix_now() -> f64 {
         .as_secs_f64()
 }
 
-/// Every launch's state: the single note store under the XDG data home (ADR-0001).
+/// Where the launch's buffer comes from, as the command line asked: the single SQLite store
+/// (every launch's Focus mode, ADR-0001), or the `.md` file a path argument names — File mode
+/// (GLOSSARY).
+enum Mode {
+    Store,
+    File(PathBuf),
+}
+
+/// The launch's mode from the command line: no path argument opens the store; one path
+/// argument opens File mode (spec: `tabula some.md`); a path followed by anything else is a
+/// clean usage error. An argument that starts with `-` belongs to the framework's own flags
+/// (`--help` among them), so it opens the store and the framework answers it. Headless
+/// tooling runs (`--snap`, `--script`, `--tree`, …) keep the throwaway store — their arguments
+/// are the tooling's, never a note file.
+fn mode_from_env() -> Mode {
+    if rune::tooling::is_headless() {
+        return Mode::Store;
+    }
+    let mut args = std::env::args_os().skip(1);
+    let Some(first) = args.next() else { return Mode::Store };
+    let path = first.to_string_lossy();
+    if path.starts_with('-') {
+        return Mode::Store;
+    }
+    if args.next().is_some() {
+        eprintln!("tabula: too many arguments — usage: tabula [note.md]");
+        std::process::exit(1);
+    }
+    Mode::File(PathBuf::from(first))
+}
+
+/// Every launch's state: the store's blank Focus-mode note, or — when a path argument opened
+/// File mode — that file's source in the buffer. A file that vanished between the launch's
+/// check and now is the same clean error it was then.
 fn init() -> State {
-    State::open(&store_path())
+    match mode_from_env() {
+        Mode::Store => State::open(&store_path()),
+        Mode::File(path) => match State::open_file(&path, &store_path()) {
+            Ok(state) => state,
+            Err(e) => fail_to_open(&path, &e),
+        },
+    }
+}
+
+/// The clean surface a path argument that will not read gets: the error on stderr, the path
+/// named, and an exit — never a window, never a panic (ticket 06).
+fn fail_to_open(path: &Path, e: &std::io::Error) -> ! {
+    eprintln!("tabula: cannot open {}: {e}", path.display());
+    std::process::exit(1)
 }
 
 fn store_path() -> PathBuf {
@@ -987,6 +1081,15 @@ const SCENES: &[(&str, fn(&mut State))] = &[
 ];
 
 fn main() {
+    // A path argument that will not read is answered here, before any window exists: the
+    // error on stderr, the path named, a nonzero exit — a clean error, never a crash
+    // (ticket 06). `init` re-reads the file once the windowed run starts; this check is the
+    // one a displayless command line gets.
+    if let Mode::File(path) = mode_from_env() {
+        if let Err(e) = std::fs::read_to_string(&path) {
+            fail_to_open(&path, &e);
+        }
+    }
     let spec = AppSpec::<State> {
         scenes: SCENES,
         poll: Some(poll),
@@ -1949,5 +2052,165 @@ mod tests {
             "para\n\n```rust\ncode\n```\n\n\n",
             "the unclosed fence's whole session round-trips byte for byte"
         );
+    }
+
+    /// File mode's full app over a `.md` file in a fresh temp directory (ticket 06): the
+    /// file's source on disk, the store beside it for the Palette's database reads — never a
+    /// mock (spec, "Testing Decisions").
+    fn rt_over_file(dir: &TempDir, name: &str, source: &str) -> Runtime<State> {
+        let file = dir.path().join(name);
+        std::fs::write(&file, source).expect("the note file is written");
+        let state =
+            State::open_file(&file, &dir.path().join("notes.db")).expect("the file opens as the buffer");
+        let mut rt =
+            Runtime::new(state, view, (640.0, 480.0), Env { system_dark: true, scale: 1.0 });
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        rt
+    }
+
+    /// What the `.md` file on disk holds right now.
+    fn file_bytes(dir: &TempDir, name: &str) -> String {
+        std::fs::read_to_string(dir.path().join(name)).expect("the note file is on disk")
+    }
+
+    /// The store beside a file-mode session, for asserting what SQLite holds.
+    fn file_session_store(dir: &TempDir) -> Store {
+        Store::open(dir.path().join("notes.db")).expect("the store opens")
+    }
+
+    /// A path argument opens the file as the buffer: an edit autosaves back into the file,
+    /// atomically and byte for byte — frontmatter untouched — and no database write occurs
+    /// while the file buffer is open (ticket 06's first box).
+    #[test]
+    fn file_mode_saves_edits_back_to_the_file_and_never_writes_the_database() {
+        let dir = TempDir::new().unwrap();
+        // A database note seeded first: the session must leave it exactly as it is.
+        let seed = file_session_store(&dir);
+        let seeded = seed
+            .save_note("# a database note\n\nuntouched.\n", 1_700_000_000.0)
+            .expect("the seeded note saves");
+        drop(seed);
+
+        let source = "---\ntitle: wax tablets\ntags: [capture]\nauthor: raz\n---\n\n# wax tablets\n\nwipe, write, wipe.\n";
+        let mut rt = rt_over_file(&dir, "note.md", source);
+
+        // The file's whole source is the buffer: the frontmatter block holds the cursor, raw
+        // and verbatim under it.
+        assert_eq!(note_text(&rt), "---\ntitle: wax tablets\ntags: [capture]\nauthor: raz\n---");
+
+        // Click into the body block and edit it.
+        settle(&mut rt);
+        let (x, y) = rt.find("block-2").expect("the body block is findable");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(note_text(&rt), "wipe, write, wipe.", "the click put the cursor in the body block");
+        press(&mut rt, Key::End);
+        type_keys(&mut rt, " again");
+
+        rt.frame(0.1); // inside the debounce
+        assert_eq!(file_bytes(&dir, "note.md"), source, "before the debounce, the file is as it was");
+
+        rt.frame(AUTOSAVE_DEBOUNCE + 0.1);
+        assert_eq!(
+            file_bytes(&dir, "note.md"),
+            "---\ntitle: wax tablets\ntags: [capture]\nauthor: raz\n---\n\n# wax tablets\n\nwipe, write, wipe. again\n",
+            "the debounced save landed in the file, byte for byte — frontmatter and all"
+        );
+
+        // SQLite was never written: the seed is the store's one note, exactly as it was.
+        let store = file_session_store(&dir);
+        assert_eq!(store.note_count().expect("the count reads"), 1, "the file-mode session wrote no note");
+        assert_eq!(
+            store.note_source(seeded).expect("the seeded note reads back"),
+            "# a database note\n\nuntouched.\n"
+        );
+    }
+
+    /// `Ctrl+S` forces the file-mode write at once, and the session's end flushes whatever the
+    /// debounce had not — the file's own two save paths (ticket 06's first box).
+    #[test]
+    fn ctrl_s_and_the_sessions_end_flush_the_file_mode_buffer() {
+        let dir = TempDir::new().unwrap();
+        let mut rt = rt_over_file(&dir, "note.md", "para one\n");
+        press(&mut rt, Key::End); // the loaded buffer's cursor sits at its first byte
+
+        type_keys(&mut rt, " and more");
+        rt.frame(0.1); // inside the debounce
+        assert_eq!(file_bytes(&dir, "note.md"), "para one\n", "nothing is written yet");
+
+        cmd(&mut rt, 's');
+        assert_eq!(file_bytes(&dir, "note.md"), "para one and more\n", "Ctrl+S writes the file at once");
+
+        type_keys(&mut rt, "!");
+        rt.frame(0.1); // the debounce has not passed again
+        drop(rt); // the session ends
+        assert_eq!(file_bytes(&dir, "note.md"), "para one and more!\n", "the session's end flushes the file");
+
+        // And the session never wrote a note to the store.
+        assert_eq!(file_session_store(&dir).note_count().expect("the count reads"), 0);
+    }
+
+    /// The Palette still works over database notes while the file buffer is open, and
+    /// switching to one flushes the file first; the session that follows writes where the file
+    /// session never did (ticket 06's third box).
+    #[test]
+    fn the_palette_opens_database_notes_and_switching_flushes_the_file_first() {
+        let dir = TempDir::new().unwrap();
+        let seed = file_session_store(&dir);
+        let seeded =
+            seed.save_note("# harbor lights\n\nships after dark.\n", 1_700_000_000.0).expect("the seeded note saves");
+        drop(seed);
+
+        let mut rt = rt_over_file(&dir, "note.md", "para one\n");
+        press(&mut rt, Key::End); // the loaded buffer's cursor sits at its first byte
+        type_keys(&mut rt, " more");
+        rt.frame(0.1); // inside the debounce: the file buffer is dirty, nothing written yet
+
+        cmd(&mut rt, 'p');
+        type_keys(&mut rt, "harbor");
+        assert_eq!(
+            element(&rt, "palette-row-0").label.as_deref(),
+            Some("harbor lights"),
+            "the Palette lists database notes while the file buffer is open"
+        );
+        press(&mut rt, Key::Enter);
+
+        assert_eq!(file_bytes(&dir, "note.md"), "para one more\n", "the switch flushed the file first");
+        assert!(rt.find("palette").is_none(), "the Palette closed on the switch");
+        assert_eq!(note_text(&rt), "# harbor lights", "the chosen database note is the one open");
+
+        // The buffer the switch landed in is the store's: an edit saves into SQLite, and the
+        // file keeps its own last write.
+        press(&mut rt, Key::End);
+        type_keys(&mut rt, " tonight");
+        rt.frame(0.1); // the debounce clock starts, as it does after any typing
+        rt.frame(AUTOSAVE_DEBOUNCE + 0.1);
+        let store = file_session_store(&dir);
+        assert_eq!(
+            store.note_source(seeded).expect("the chosen note reads back"),
+            "# harbor lights tonight\n\nships after dark.\n",
+            "the store session's edit saved into the database"
+        );
+        assert_eq!(file_bytes(&dir, "note.md"), "para one more\n", "the file was not written again");
+        assert_eq!(store.note_count().expect("the count reads"), 1);
+    }
+
+    /// A missing path is an error the caller surfaces, never a fabricated buffer — and it is
+    /// answered before the store is even opened (ticket 06's fourth box).
+    #[test]
+    fn a_missing_path_is_a_clean_error_never_a_buffer() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("no-such-note.md");
+
+        let err = match State::open_file(&missing, &dir.path().join("notes.db")) {
+            Ok(_) => panic!("the missing path errors, never a buffer"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!missing.exists(), "no file was fabricated for it");
+        assert!(!dir.path().join("notes.db").exists(), "the store was never opened on the way");
     }
 }
