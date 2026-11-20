@@ -1,0 +1,3 @@
+# 0007 — The unlock prompt is the first screen, and File mode skips it
+
+ADR-0004's sealed store made a passphrase prompt unavoidable but left it undesigned, and v1 puts it in front of every launch — including `tabula some.md`, which never touches the store. v2 makes the prompt the app's first designed screen: it is what a launch shows while the store is sealed, and Focus mode is what it opens into. File mode opens its file straight to the caret and never asks for a passphrase; the store unlocks only if something actually asks for it. Prompting for a store you are not going to open is ceremony with no purpose. Amends ADR-0004.
