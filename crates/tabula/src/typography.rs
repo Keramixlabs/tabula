@@ -83,6 +83,12 @@ pub fn status_style() -> TextStyle {
     TextStyle { tracking: 0.5, ..TextStyle::new(11.5, 400.0).mono() }
 }
 
+/// A Palette command row's own rung (ticket 07): the mono at the code size, 13.5 on 21 — one
+/// step above the status line's 11.5, so a verb reads as a label without dressing as chrome.
+pub fn command_style() -> TextStyle {
+    TextStyle::new(13.5, 400.0).lh(21.0).mono()
+}
+
 /// The focused block's raw-source style (ADR-0002): prose constructs edit in the sans, a
 /// fenced code construct's source — open or closed — edits in the mono, as it renders.
 pub fn source_style(fenced: bool) -> TextStyle {
@@ -145,6 +151,9 @@ mod tests {
         assert_eq!(prose.family, rune::Family::Sans);
         assert_eq!(status_style().family, rune::Family::Mono, "the status line is a label, so it is mono");
         assert_eq!(status_style().size, 11.5);
+        let command = command_style();
+        assert_eq!(command.family, rune::Family::Mono, "a command row is a label, so it is mono");
+        assert_eq!((command.size, command.line_height), (13.5, 21.0), "at the code size, a rung above the status line");
         assert_eq!(source_style(false), prose, "a prose block's source edits in the serif");
         let fenced = source_style(true);
         assert_eq!(fenced.family, rune::Family::Mono, "a fence's source edits in the mono");

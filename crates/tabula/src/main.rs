@@ -70,12 +70,13 @@
 //! mode's export is export-as elsewhere, its own file untouched. Cancelling writes nothing,
 //! and the note is exactly where it was.
 
-//! The Palette's one command (ticket 14): a query that fuzzy-matches "backup" pins the
-//! **Backup** command above the hits, and Enter — or a click — snapshots the whole store
-//! into a timestamped file in the backups directory beside the live database, the buffer
-//! flushed first so the snapshot holds every keystroke the open note carries (spec, Backup;
-//! ADR-0001: a complete backup is one copyable file, and the snapshot opens as a store in
-//! its own right).
+//! The Palette's one command (ticket 07): a query that fuzzy-matches "backup" pins the
+//! **backup** verb above the hits — mono, led by the accent `›`, a right-hand `run` hint —
+//! and Enter — or a click — snapshots the whole store into a timestamped file in the backups
+//! directory beside the live database, the buffer flushed first so the snapshot holds every
+//! keystroke the open note carries (spec, Backup; ADR-0001: a complete backup is one copyable
+//! file, and the snapshot opens as a store in its own right). The Palette stays open and its
+//! foot writes the result — `backup · written · <file>` — until the query changes.
 
 //! The store is sealed at rest (ticket 15, ADR-0004): one passphrase — no YubiKey —
 //! stretches through Argon2id and seals the whole database file under XChaCha20-Poly1305,
@@ -112,6 +113,8 @@ use tabula_core::file_mode;
 use tabula_core::pdf;
 use tabula_core::{Block, ListedNote, NoteId, SearchHit, Store, StoreError, derive_title, ends_in_open_fence, headings, merge_blocks, relative_date, split_blocks};
 
+use typography::command_style;
+
 mod config;
 mod theme;
 mod typography;
@@ -145,7 +148,7 @@ const AUTOSAVE_DEBOUNCE: f64 = 0.5;
 /// How many hits the Palette lists at once.
 const PALETTE_LIMIT: usize = 8;
 
-/// The Palette's one command (ticket 14): the Backup command's name, shown as a row while the
+/// The Palette's one command (ticket 07): the backup verb's name, shown as a row while the
 /// query fuzzy-matches it, run by Enter or a click.
 const BACKUP_COMMAND: &str = "backup";
 
@@ -250,12 +253,15 @@ struct State {
 
 /// The fuzzy finder while open: the query being typed, the hits it ranks, the keyboard-chosen
 /// row underlined — and the Palette's one command while the query fuzzy-matches its name
-/// (ticket 14), pinned above the hits.
+/// (ticket 07), pinned above the hits, and what it wrote once it has run.
 struct Palette {
     query: TextEdit,
-    /// The Backup command's row (ticket 14): shown while the query fuzzy-matches its name,
-    /// always the first row, one Enter away.
+    /// The backup verb's command row (ticket 07): shown while the query fuzzy-matches its
+    /// name, always the first row, one Enter away.
     backup: bool,
+    /// The last command's result (ticket 07): the snapshot file backup wrote, written into
+    /// the foot until the query changes.
+    result: Option<String>,
     hits: Vec<SearchHit>,
     selected: usize,
 }
@@ -873,7 +879,7 @@ impl State {
 
     /// Opens the Palette over the note: fresh query, focus in it, nothing listed until the
     /// query asks for something — a command's name included, when that is what it spells
-    /// (ticket 14). From a file note over a sealed store (ticket 05, ADR-0007) it is the
+    /// (ticket 07). From a file note over a sealed store (ticket 05, ADR-0007) it is the
     /// store's surface asking: the unlock prompt appears in place, Enter continues into the
     /// Palette the user asked for, and Esc cancels back to the file untouched.
     fn open_palette(&mut self) {
@@ -892,7 +898,7 @@ impl State {
         let mut query = TextEdit::new("");
         query.focused = true;
         self.edit.focused = false;
-        self.palette = Some(Palette { query, backup: false, hits: Vec::new(), selected: 0 });
+        self.palette = Some(Palette { query, backup: false, result: None, hits: Vec::new(), selected: 0 });
     }
 
     /// Closes the Palette and puts the caret back in the note.
@@ -902,13 +908,16 @@ impl State {
     }
 
     /// Reruns the Palette's search over the store: title, body and tags, recency favored —
-    /// and the Backup command's row when the query fuzzy-matches its name (ticket 14).
-    /// A file note never sees the row (ticket 05): Backup is a store verb, and the app must
-    /// not act on a store it does not own the buffer of.
+    /// and the backup verb's command row when the query fuzzy-matches its name (ticket 07).
+    /// A file note never sees the row (ticket 05): backup is a store verb, and the app must
+    /// not act on a store it does not own the buffer of. A changed query also clears the last
+    /// command's result: the foot names what was written only until the user asks for
+    /// something else.
     fn refresh_palette(&mut self) {
         let Some(p) = self.palette.as_mut() else { return };
         p.backup = matches!(self.buffer, Buffer::Store { .. })
             && fuzzy_matches_command(&p.query.text, BACKUP_COMMAND);
+        p.result = None;
         let hits = self.store.search(&p.query.text, PALETTE_LIMIT, unix_now());
         p.hits = hits.expect("the palette search runs");
         p.selected = 0;
@@ -930,8 +939,10 @@ impl State {
         self.dirty_since = None;
     }
 
-    /// Runs the row the keyboard chose (Enter) and closes the Palette: the Backup command
-    /// when its row is the chosen one (ticket 14), else the chosen hit's note.
+    /// Runs the row the keyboard chose (Enter): the backup verb when its row is the chosen
+    /// one (ticket 07) — the command runs in place, the Palette staying open so its foot can
+    /// write what it wrote — else the chosen hit's note, which opens and closes the Palette
+    /// over it.
     fn open_selected(&mut self) {
         let chosen = {
             let Some(p) = self.palette.as_ref() else { return };
@@ -944,15 +955,15 @@ impl State {
             };
             (backup, id)
         };
-        self.close_palette();
         if chosen.0 {
             self.run_backup();
         } else if let Some(id) = chosen.1 {
+            self.close_palette();
             self.open_note(id);
         }
     }
 
-    /// Runs the row a click landed on — the Backup command's, or a hit's note.
+    /// Runs the row a click landed on — the backup verb's, or a hit's note (ticket 07).
     fn open_hit(&mut self, i: usize) {
         if let Some(p) = self.palette.as_mut() {
             p.selected = i;
@@ -960,21 +971,29 @@ impl State {
         self.open_selected();
     }
 
-    /// Runs the Palette's Backup command (ticket 14): the buffer flushes first — the
-    /// snapshot holds every keystroke the open note carries — then the whole store snapshots
-    /// through SQLite's own `VACUUM INTO` into a timestamped file in the backups directory
-    /// beside the live database, a complete copy that opens as a store in its own right (spec,
-    /// Backup; ADR-0001: a complete backup is one copyable file). The note is exactly where
-    /// it was; a failure is reported, never a panic.
+    /// Runs the Palette's backup verb (ticket 07): the buffer flushes first — the snapshot
+    /// holds every keystroke the open note carries — then the whole store snapshots through
+    /// SQLite's own `VACUUM INTO` into a timestamped file in the backups directory beside the
+    /// live database, a complete copy that opens as a store in its own right (spec, Backup;
+    /// ADR-0001: a complete backup is one copyable file). The note is exactly where it was,
+    /// and the Palette's foot names the file it wrote, staying until the query changes. A
+    /// failure is reported, never a panic.
     fn run_backup(&mut self) {
         self.save();
-        if let Err(e) = self.store.backup(unix_now()) {
-            eprintln!("tabula: backing the store up failed: {e}");
+        match self.store.backup(unix_now()) {
+            Ok(path) => {
+                if let Some(name) = path.file_name() {
+                    if let Some(p) = self.palette.as_mut() {
+                        p.result = Some(name.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            Err(e) => eprintln!("tabula: backing the store up failed: {e}"),
         }
     }
 
-    /// Moves the keyboard's choice through the Palette's rows — the Backup command's row and
-    /// the hits — wrapping at both ends.
+    /// Moves the keyboard's choice through the Palette's rows — the backup verb's command row
+    /// and the hits — wrapping at both ends (ticket 07: one list, the command row index 0).
     fn move_palette_selection(&mut self, step: isize) {
         let Some(p) = self.palette.as_mut() else { return };
         let len = p.backup as isize + p.hits.len() as isize;
@@ -1916,7 +1935,7 @@ fn passphrase_surface(l: &Lock, kit: &Kit) -> El {
 
 /// Whether the Palette's query fuzzy-matches a command's name — the same looseness the fuzzy
 /// finder gives notes, applied to one word: each of the query's characters appears in `name`,
-/// in order, ignoring case. An empty query matches nothing, as it matches no note (ticket 14).
+/// in order, ignoring case. An empty query matches nothing, as it matches no note (ticket 07).
 fn fuzzy_matches_command(query: &str, name: &str) -> bool {
     let mut rest = name.chars();
     'query: for q in query.chars() {
@@ -1931,11 +1950,12 @@ fn fuzzy_matches_command(query: &str, name: &str) -> bool {
 }
 
 /// The Palette (GLOSSARY): the strip every overlay wears (ticket 04) — a mono head
-/// (`ctrl+p · palette` left, `esc` right) over a hairline, the query in the body, the Backup
-/// command's row (ticket 14) and the ranked hits under it each ruled with the same hairline,
-/// the chosen row sitting on the design's elevated surface, and a foot carrying the keys at
-/// its left and the choice's position at its right. It is a modal — Esc dismisses it, the note
-/// behind it is inert — and Enter runs the chosen row: the Backup command, or a hit's note.
+/// (`ctrl+p · palette` left, `esc` right) over a hairline, the query in the body, the backup
+/// verb's command row (ticket 07) and the ranked hits under it each ruled with the same
+/// hairline, the chosen row sitting on the design's elevated surface, and a foot carrying the
+/// keys at its left — or, once a command has run, the result it wrote (ticket 07) — and the
+/// count of what the query listed at its right. It is a modal — Esc dismisses it, the note
+/// behind it is inert — and Enter runs the chosen row: the backup verb, or a hit's note.
 fn palette_overlay(p: &Palette, kit: &Kit) -> El {
     let query = text_input(&p.query, note_style())
         .key("palette-query")
@@ -1961,40 +1981,60 @@ fn palette_overlay(p: &Palette, kit: &Kit) -> El {
         })
         .on_submit(|s: &mut State, _| s.open_selected());
 
-    // The Backup command's own row (ticket 14): pinned above the hits, chosen the moment the
-    // query spells its name.
+    // The backup verb's own command row (ticket 07): pinned above the hits, chosen the moment
+    // the query spells its name. Mono, led by the accent `›`, its name at the code size, a
+    // right-hand hint saying what Enter does — and its own hairline under it is the one that
+    // separates the command block from the first note row, leaving with the row when the
+    // query stops matching.
     let backup_row = p.backup.then(|| {
         row()
             .key("palette-row-0")
             .role("option")
-            .label("Backup")
+            .label(BACKUP_COMMAND)
             .w_full()
             .px(12.0)
             .py(6.0)
-            .gap(10.0)
+            .justify_between()
             .center_y()
             .radius(0.0)
             // The chosen row sits on the design's elevated surface — never an accent
             // (ticket 04).
             .fill(if p.selected == 0 { kit.c.layer_01 } else { Color::TRANSPARENT })
-            // Every row carries the hairline rule under it (ticket 04).
+            // The hairline rule under it separates the command block from the first note
+            // row (ticket 07).
             .border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_weak)
             .on_press_tx(move |s: &mut State, _| s.open_hit(0))
             .child(
-                text("Backup")
-                    .font(status_style())
-                    .color(if p.selected == 0 { kit.c.text_base } else { kit.c.text_muted }),
+                row()
+                    .key("palette-command")
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        // The accent `›`: the mark that says this row runs something
+                        // (ticket 07), never a filled surface.
+                        text("›")
+                            .key("palette-command-mark")
+                            .font(command_style())
+                            .color(kit.c.text_accent),
+                    )
+                    .child(
+                        text(BACKUP_COMMAND)
+                            .key("palette-command-name")
+                            .font(command_style())
+                            .color(kit.c.text_base),
+                    ),
             )
             .child(
-                text("snapshot the store")
+                text("run")
+                    .key("palette-command-hint")
                     .font(status_style())
-                    .color(kit.c.text_muted),
+                    .color(kit.c.text_faint),
             )
     });
 
     let rows = p.hits.iter().enumerate().map(|(i, hit)| {
-        // The Backup command's row owns index 0 while it is on screen (ticket 14); the hits
-        // keep their keys under it.
+        // The backup verb's command row owns index 0 while it is on screen (ticket 07); the
+        // hits keep their keys under it.
         let row = i + p.backup as usize;
         let shown = if hit.title.is_empty() { "untitled" } else { hit.title.as_str() };
         el()
@@ -2042,12 +2082,62 @@ fn palette_overlay(p: &Palette, kit: &Kit) -> El {
             .children(rows)
     };
 
-    // The foot's count names where the choice sits among the rows on screen.
-    let rows_total = p.backup as usize + p.hits.len();
-    let count = if rows_total == 0 {
-        "0 of 0".to_owned()
-    } else {
-        format!("{} of {}", p.selected + 1, rows_total)
+    // The foot's count names what the query listed (ticket 07): the verb's row and the notes
+    // under it, in the quietest ink, at the foot's right end — the legend ticket 04 built.
+    let notes = match p.hits.len() {
+        1 => "1 note".to_owned(),
+        n => format!("{n} notes"),
+    };
+    let count = if p.backup { format!("1 verb · {notes}") } else { notes };
+
+    // The foot's left end: the keys that drive the list — or, once the backup verb has run
+    // (ticket 07), the result it wrote, `backup · written · <file>`, the word "written" in
+    // the accent ink and the rest in the quietest, staying until the query changes.
+    let foot = match &p.result {
+        None => overlay_foot(
+            kit,
+            "palette",
+            "↑↓ move · ↵ open",
+            "palette-foot-keys",
+            &count,
+            "palette-foot-count",
+        ),
+        Some(file) => row()
+            .key("palette-foot")
+            .w_full()
+            .px(12.0)
+            .py(6.0)
+            .justify_between()
+            .center_y()
+            .child(
+                row()
+                    .key("palette-foot-result")
+                    .center_y()
+                    .child(
+                        text("backup · ")
+                            .key("palette-foot-verb")
+                            .font(status_style())
+                            .color(kit.c.text_faint),
+                    )
+                    .child(
+                        text("written")
+                            .key("palette-foot-written")
+                            .font(status_style())
+                            .color(kit.c.text_accent),
+                    )
+                    .child(
+                        text(format!(" · {file}"))
+                            .key("palette-foot-file")
+                            .font(status_style())
+                            .color(kit.c.text_faint),
+                    ),
+            )
+            .child(
+                text(count)
+                    .key("palette-foot-count")
+                    .font(status_style())
+                    .color(kit.c.text_faint),
+            ),
     };
 
     kit.elevate(
@@ -2064,14 +2154,7 @@ fn palette_overlay(p: &Palette, kit: &Kit) -> El {
             .child(overlay_head(kit, "palette", "ctrl+p · palette", "esc"))
             .child(col().px(12.0).pt(8.0).pb(6.0).child(query))
             .child(results)
-            .child(overlay_foot(
-                kit,
-                "palette",
-                "↑↓ move · ↵ open",
-                "palette-foot-keys",
-                &count,
-                "palette-foot-count",
-            )),
+            .child(foot),
         &kit.elevation.overlay,
     )
 }
@@ -3079,9 +3162,10 @@ mod tests {
         assert_eq!(note_text(&rt), "# wax", "the clicked hit's note is the one open");
     }
 
-    /// Ticket 14's command row: while the query fuzzy-matches "backup", the Backup command
-    /// pins above the hits — and only while it matches — with the keyboard's choice starting
-    /// on it, so Enter runs the command and not the note it sits over.
+    /// Ticket 07's command row: while the query fuzzy-matches "backup", the backup verb pins
+    /// one command row above the hits — mono, `›`-led, `run` at its right — and only while it
+    /// matches — with the keyboard's choice starting on it, so Enter runs the command and its
+    /// foot writes the file it wrote, the Palette staying open to say so.
     #[test]
     fn the_backup_row_pins_above_the_hits_while_the_query_matches_its_name() {
         let dir = TempDir::new().unwrap();
@@ -3095,10 +3179,42 @@ mod tests {
         let mut rt = rt_over(&dir);
         cmd(&mut rt, 'p');
         type_keys(&mut rt, "back");
+        // The command row: exactly one, at the top, its text the verb, its hint what Enter
+        // does — mono, `›`-led, the mark on the accent.
         assert_eq!(
             element(&rt, "palette-row-0").label.as_deref(),
-            Some("Backup"),
-            "a query that fuzzy-matches the command's name pins its row above the hits"
+            Some("backup"),
+            "a query that fuzzy-matches the verb's name pins its row above the hits"
+        );
+        assert_eq!(
+            rt.elements().into_iter().filter(|e| e.label.as_deref() == Some("backup")).count(),
+            1,
+            "exactly one command row is on screen"
+        );
+        assert_eq!(
+            element(&rt, "palette-command-name").text.as_deref(),
+            Some("backup"),
+            "the row's text is the verb's name"
+        );
+        assert_eq!(
+            element(&rt, "palette-command-mark").text.as_deref(),
+            Some("›"),
+            "the row is led by the mark"
+        );
+        assert_eq!(
+            element(&rt, "palette-command-mark").text_color,
+            Some(rt.state.theme.kit().c.text_accent),
+            "the mark carries the one accent, an ink never a surface"
+        );
+        assert_eq!(
+            element(&rt, "palette-command-name").text_color,
+            Some(rt.state.theme.kit().c.text_base),
+            "the verb's name carries the prose ink"
+        );
+        assert_eq!(
+            element(&rt, "palette-command-hint").text.as_deref(),
+            Some("run"),
+            "the right-hand hint says what Enter does"
         );
         assert_eq!(
             element(&rt, "palette-row-1").label.as_deref(),
@@ -3106,7 +3222,8 @@ mod tests {
             "the note the query also matches is still listed, under the command"
         );
 
-        // A query that misses the name knows nothing of it: the rows are the notes' alone.
+        // A query that misses the name knows nothing of it: the rows are the notes' alone,
+        // and the separating hairline leaves with the row.
         for _ in 0..4 { press(&mut rt, Key::Backspace); } // backspace "back" away
         type_keys(&mut rt, "wax");
         assert_eq!(
@@ -3114,15 +3231,23 @@ mod tests {
             Some("wax tablets"),
             "a query that misses the name lists hits alone — no command row"
         );
+        assert!(
+            rt.elements().into_iter().all(|e| e.key.as_deref() != Some("palette-command-hint")),
+            "no hint, no mark, no row — the command block and its rule are gone"
+        );
 
-        // Back under the command's name, the choice starts on the command's row, and Enter
-        // runs it: the snapshot lands in the backups directory beside the live database.
+        // Back under the verb's name, the choice starts on the command's row, and Enter
+        // runs it: the snapshot lands in the backups directory beside the live database,
+        // and the Palette's foot names the file it wrote.
         for _ in 0..3 { press(&mut rt, Key::Backspace); }
         type_keys(&mut rt, "back");
         let backups = dir.path().join("backups");
         assert!(!backups.exists(), "nothing is written until the command runs");
         press(&mut rt, Key::Enter);
-        assert!(rt.find("palette").is_none(), "Enter runs the command and closes the Palette");
+        assert!(
+            rt.find("palette").is_some(),
+            "Enter runs the command and the Palette stays open to report it"
+        );
         let entries: Vec<_> = std::fs::read_dir(&backups)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -3132,6 +3257,39 @@ mod tests {
         assert!(
             name.starts_with("notes-backup-"),
             "the snapshot is timestamped beside the live database: {name}"
+        );
+        assert_eq!(
+            element(&rt, "palette-foot-file").text.as_deref(),
+            Some(format!(" \u{b7} {name}").as_str()),
+            "the foot writes the result: the snapshot file's own name"
+        );
+        assert_eq!(
+            element(&rt, "palette-foot-written").text.as_deref(),
+            Some("written"),
+            "the result says it was written"
+        );
+        assert_eq!(
+            element(&rt, "palette-foot-written").text_color,
+            Some(rt.state.theme.kit().c.text_accent),
+            "the word written carries the accent ink"
+        );
+        assert_eq!(
+            element(&rt, "palette-foot-count").text.as_deref(),
+            Some("1 verb \u{b7} 1 note"),
+            "the foot's right end still counts what the query listed"
+        );
+
+        // The result stays until the query changes: one more character and the foot is the
+        // keys' own legend again.
+        type_keys(&mut rt, "u");
+        assert!(
+            rt.elements().into_iter().all(|e| e.key.as_deref() != Some("palette-foot-file")),
+            "a changed query clears the result line"
+        );
+        assert_eq!(
+            element(&rt, "palette-foot-keys").text.as_deref(),
+            Some("\u{2191}\u{2193} move \u{b7} \u{21b5} open"),
+            "the foot carries the keys again"
         );
 
         // The snapshot opens as a store in its own right, holding exactly what the live one
@@ -3176,28 +3334,35 @@ mod tests {
         );
     }
 
-    /// A click on the Backup command's row runs it, exactly as Enter does (ticket 14).
+    /// A click on the backup verb's command row runs it, exactly as Enter does (ticket 07) —
+    /// and the Palette stays open over its own report.
     #[test]
     fn a_click_on_the_backup_row_runs_it() {
         let dir = TempDir::new().unwrap();
         let mut rt = rt_over(&dir);
         cmd(&mut rt, 'p');
         type_keys(&mut rt, "bkup"); // the fuzzy finder's own looseness spells the name
-        assert_eq!(element(&rt, "palette-row-0").label.as_deref(), Some("Backup"));
+        assert_eq!(element(&rt, "palette-row-0").label.as_deref(), Some("backup"));
 
         let (x, y) = rt.find("palette-row-0").expect("the command's row is findable");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("palette").is_none(), "the click ran the command and closed the Palette");
+        assert!(rt.find("palette").is_some(), "the click ran the command and the Palette stays to report it");
         let entries: Vec<_> = std::fs::read_dir(dir.path().join("backups"))
             .unwrap()
             .filter_map(|e| e.ok())
             .collect();
         assert_eq!(entries.len(), 1);
+        let name = entries[0].file_name().to_string_lossy().into_owned();
+        assert_eq!(
+            element(&rt, "palette-foot-file").text.as_deref(),
+            Some(format!(" \u{b7} {name}").as_str()),
+            "the foot names the snapshot the click wrote"
+        );
     }
 
-    /// The Backup command flushes the buffer first (ticket 14): keystrokes still unsaved in the
+    /// The backup verb flushes the buffer first (ticket 07): keystrokes still unsaved in the
     /// open note — inside the autosave debounce, no less — are in the snapshot, and the note
     /// carries on exactly where it was.
     #[test]
@@ -3235,9 +3400,9 @@ mod tests {
         assert_eq!(note_text(&rt), "# wax tablets", "the note carries on where it was");
     }
 
-    /// The Backup row never appears for a file note (ticket 05): Backup is a store verb,
-    /// and the Palette over a file note never offers it — the store's own command rows
-    /// (ticket 07) decide what a file note may ask of the store. Nothing is written, the
+    /// The backup verb's command row never appears for a file note (ticket 05): backup is a
+    /// store verb, and the Palette over a file note never offers it — the store's own command
+    /// rows (ticket 07) decide what a file note may ask of the store. Nothing is written, the
     /// file least of all.
     #[test]
     fn the_backup_row_never_appears_for_a_file_note() {
@@ -3253,7 +3418,7 @@ mod tests {
         cmd(&mut rt, 'p');
         type_keys(&mut rt, "backup");
         assert!(
-            !rt.elements().into_iter().any(|e| e.label.as_deref() == Some("Backup")),
+            !rt.elements().into_iter().any(|e| e.label.as_deref() == Some("backup")),
             "no command row is offered over a file note"
         );
         assert!(shows(&rt, "text", "no matches"), "the query is just a note search");
@@ -5273,8 +5438,9 @@ mod tests {
     }
 
     /// Ticket 04's strip language, the Palette: the head carries the chord and the name at
-    /// its left and the dismiss hint at its right over a hairline, the foot the keys and the
-    /// choice's position — all mono, all theme tokens, on the design's one ground.
+    /// its left and the dismiss hint at its right over a hairline, the foot the keys and —
+    /// since ticket 07 — the count of what the query listed, all mono, all theme tokens, on
+    /// the design's one ground.
     #[test]
     fn the_palette_wears_the_strip_head_and_foot() {
         let dir = TempDir::new().unwrap();
@@ -5297,15 +5463,15 @@ mod tests {
         );
         assert_eq!(
             element(&rt, "palette-foot-count").text.as_deref(),
-            Some("0 of 0"),
+            Some("0 notes"),
             "an empty query counts no rows"
         );
 
         type_keys(&mut rt, "wax");
         assert_eq!(
             element(&rt, "palette-foot-count").text.as_deref(),
-            Some("1 of 1"),
-            "the count names where the choice sits"
+            Some("1 note"),
+            "the count names what the query listed"
         );
     }
 
