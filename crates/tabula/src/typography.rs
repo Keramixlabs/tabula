@@ -89,6 +89,14 @@ pub fn source_style(fenced: bool) -> TextStyle {
     if fenced { note_style().mono() } else { note_style() }
 }
 
+/// The unlock prompt's field (GLOSSARY, ticket 06): the masked passphrase in the mono at the
+/// note's title scale — 26 on 56, tracked so the mask reads as a row of characters rather
+/// than prose — the one row the leaf gives it where the note's title will sit once the store
+/// is open, underlined by a hairline and framed by nothing else.
+pub fn passphrase_style() -> TextStyle {
+    TextStyle { tracking: 2.0, ..TextStyle::new(26.0, 400.0).lh(56.0).mono() }
+}
+
 /// The note's markdown look, built from the active theme's kit (ticket 08 keeps every colour
 /// there) with the type stepped deliberately on top of it: the body matches the editor's
 /// 15-on-24 so a note reads one size however a block is held; the headings ladder 24, 19,
@@ -141,6 +149,17 @@ mod tests {
         let fenced = source_style(true);
         assert_eq!(fenced.family, rune::Family::Mono, "a fence's source edits in the mono");
         assert_eq!((fenced.size, fenced.line_height), (15.5, 26.5), "at the prose size, only the family changes");
+    }
+
+    /// The unlock prompt's field (ticket 06): mono at the note's title scale — one
+    /// 56-point row, tracked so the mask reads as a row of characters — the only size
+    /// between the prose and the headings ladders, and no new family.
+    #[test]
+    fn the_unlock_field_is_mono_at_the_title_scale() {
+        let field = passphrase_style();
+        assert_eq!(field.family, rune::Family::Mono);
+        assert_eq!((field.size, field.line_height), (26.0, 56.0), "the row is its own line height");
+        assert!(field.tracking > 0.0, "the mask is tracked out, not set as prose");
     }
 
     /// The window opens at its chosen default, resizes no smaller than its chosen minimum,

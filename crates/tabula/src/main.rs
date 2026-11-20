@@ -81,10 +81,14 @@
 //! stretches through Argon2id and seals the whole database file under XChaCha20-Poly1305,
 //! so the file on disk holds no readable byte of any note, and a backup snapshot is sealed
 //! the same way. A store launch prompts (ticket 05, ADR-0007): a first launch — or a store
-//! from before encryption — chooses the passphrase the store will be sealed with; every
-//! later one unlocks; either way the leaf that follows is blank — never the note typed
-//! last. A wrong passphrase refuses cleanly — the prompt says so and the store file never
-//! changes — and the decrypted database lives only in memory, re-sealed whole on every
+//! from before encryption — chooses the passphrase the store will be sealed with, typed
+//! twice, `once more` confirming it (ADR-0010); every later one unlocks; either way the leaf
+//! that follows is blank — never the note typed last. The prompt is the leaf itself (ticket
+//! 06): no card, the page ground and the note's own measure, a mono eyebrow, the field where
+//! the title will sit underlined by a hairline, the hint row under it, and no button anywhere
+//! — Enter is the only key that acts. A wrong passphrase refuses cleanly — one mono line
+//! under the hairline, and the store file never changes — and the decrypted database lives
+//! only in memory, re-sealed whole on every
 //! save, so no plaintext ever sits on disk. A file launch never prompts at all (ADR-0007):
 //! the file opens at the caret and the store stays sealed until one of its surfaces — the
 //! Palette, the All Notes list — asks for it, the unlock prompt appearing in place and
@@ -288,21 +292,40 @@ enum PendingSurface {
     AllNotes,
 }
 
-/// The launch's one surface while the store is locked (ticket 15, ADR-0004): the passphrase
-/// prompt. Choosing — a first launch, or a store from before encryption being sealed in
-/// place — types the passphrase the store will be sealed with; unlocking types the one it
-/// was sealed with. Enter submits; a refused one says why under the field, and the store
-/// file never changes until it is opened. From a file note (ticket 05) the same prompt is
-/// what a store surface asks for, [`Lock::then`] naming the surface Enter continues into
-/// and Esc cancels back from.
+/// Why the last submitted passphrase was refused (ticket 06): one mono line under the
+/// hairline, each refusal its own wording — and on none of them does the store file change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// The typed passphrase does not open this sealed store — the unlock's clean refusal.
+    Wrong,
+    /// The first field was submitted empty: the store is never sealed to nothing (ADR-0004).
+    Empty,
+    /// The second field did not match the first (ADR-0010): the choice starts over.
+    Mismatch,
+}
+
+/// The launch's one surface while the store is locked (tickets 15 and 06, ADR-0004): the
+/// passphrase prompt, drawn as the leaf it unlocks — no card, the page ground and the note's
+/// own measure. Choosing — a first launch, or a store from before encryption being sealed
+/// in place — types the passphrase the store will be sealed with, `once more` confirming it
+/// before it seals (ADR-0010); unlocking types the one it was sealed with. Enter submits; a
+/// refused one says so in the one line under the hairline, and the store file never changes
+/// until it is opened. From a file note (ticket 05) the same prompt is what a store surface
+/// asks for, [`Lock::then`] naming the surface Enter continues into and Esc cancels back
+/// from.
 struct Lock {
     /// The passphrase being typed, hidden as it types.
     field: TextEdit,
+    /// The first run's second field (ADR-0010, ticket 06): `None` until the first field's
+    /// Enter stands the passphrase, then `once more` confirms it before the store seals —
+    /// and a mismatch takes it away again, the choice starting over.
+    again: Option<TextEdit>,
     /// The passphrase typed here is the one being *chosen* — a first launch, or an
     /// adoption — so any is accepted, it being the seal's own making.
     choosing: bool,
-    /// The last submitted passphrase was refused — wrong, or empty where one is chosen.
-    refused: bool,
+    /// The last submission's refusal, the one line under the hairline (ticket 06): `None`
+    /// until one is refused.
+    refused: Option<Refusal>,
     /// The store surface this prompt is standing in front of (ticket 05): set when a file
     /// note's Palette or All Notes list invoked it, opened by [`State::unlocked`] once the
     /// passphrase is accepted. Cancelling clears the prompt and the file note keeps its
@@ -372,32 +395,80 @@ impl State {
             }
         }
         let choosing = !Store::sealed(store_path);
-        state.lock = Some(Lock { field: lock_field(), choosing, refused: false, then: None });
+        state.lock = Some(Lock {
+            field: lock_field(),
+            again: None,
+            choosing,
+            refused: None,
+            then: None,
+        });
         state
     }
 
-    /// Enter on the passphrase prompt (ticket 15): the passphrase opens the store — and
-    /// with it everything else, Focus mode and the file a path argument asked for. A wrong
-    /// passphrase refuses cleanly: the message under the field, the field ready again, the
-    /// store file untouched. An empty passphrase refuses too — the store is never sealed
-    /// to nothing (ADR-0004: there is no unencrypted mode).
+    /// Enter on the passphrase prompt (tickets 15 and 06): unlocking, the passphrase opens
+    /// the store — and with it everything else, Focus mode and the file a path argument asked
+    /// for. A first run asks twice (ADR-0010): the first Enter stands the passphrase and
+    /// waits for `once more`; the second seals the store under it — and a mismatch refuses
+    /// and the choice starts over, the first field keeping its place, cleared. A refused
+    /// passphrase says so in the one line under the hairline, the field keeps its place and
+    /// its contents clear, and the store file never changes until it opens. An empty
+    /// passphrase refuses too — the store is never sealed to nothing (ADR-0004: there is no
+    /// unencrypted mode).
     fn submit_passphrase(&mut self) {
-        let (passphrase, choosing) = {
-            let Some(lock) = self.lock.as_ref() else { return };
-            (lock.field.text.clone(), lock.choosing)
-        };
-        if choosing && passphrase.is_empty() {
-            self.lock.as_mut().expect("the prompt is on screen").refused = true;
+        // The prompt comes off the state while it answers, so the store it opens can take its
+        // place — and it goes back only if the passphrase was refused.
+        let Some(mut lock) = self.lock.take() else { return };
+        // `once more` (ADR-0010): the second field confirms the first. The two match and the
+        // passphrase seals the store under them both; anything else refuses and the choice
+        // starts over, the first field keeping its place, cleared.
+        if let Some(again) = lock.again.as_mut() {
+            let first = lock.field.text.clone();
+            if first == again.text {
+                match Store::open(&self.store_path, &first) {
+                    Ok(store) => {
+                        self.unlocked(store, lock);
+                        return;
+                    }
+                    Err(e) => eprintln!("tabula: opening the store failed: {e}"),
+                }
+                self.lock = Some(lock);
+                return;
+            }
+            lock.refused = Some(Refusal::Mismatch);
+            lock.again = None;
+            lock.field.replace_text("");
+            lock.field.focused = true;
+            self.lock = Some(lock);
             return;
         }
-        match Store::open(&self.store_path, &passphrase) {
-            Ok(store) => self.unlocked(store),
-            Err(StoreError::WrongPassphrase) => {
-                let lock = self.lock.as_mut().expect("the prompt is on screen");
-                lock.refused = true;
-                lock.field.replace_text("");
+        // Choosing: an empty passphrase seals nothing, so the field refuses in place; a
+        // standing one moves to `once more`, the first field going quiet behind it.
+        if lock.choosing {
+            if lock.field.text.is_empty() {
+                lock.refused = Some(Refusal::Empty);
+            } else {
+                lock.refused = None;
+                lock.field.focused = false;
+                lock.again = Some(lock_field());
             }
-            Err(e) => eprintln!("tabula: opening the store failed: {e}"),
+            self.lock = Some(lock);
+            return;
+        }
+        // Unlocking: the passphrase opens the store or refuses cleanly — the line under the
+        // hairline says so, the field keeps its place and its contents clear, and the store
+        // file is byte for byte what it was.
+        let passphrase = lock.field.text.clone();
+        match Store::open(&self.store_path, &passphrase) {
+            Ok(store) => self.unlocked(store, lock),
+            Err(StoreError::WrongPassphrase) => {
+                lock.refused = Some(Refusal::Wrong);
+                lock.field.replace_text("");
+                self.lock = Some(lock);
+            }
+            Err(e) => {
+                eprintln!("tabula: opening the store failed: {e}");
+                self.lock = Some(lock);
+            }
         }
     }
 
@@ -405,11 +476,9 @@ impl State {
     /// guarded is replaced by the real one — and the surface the prompt was standing in
     /// front of (ticket 05) opens, exactly the one the user asked for. A launch's prompt
     /// asks for nothing beyond the store itself, so the blank leaf is what follows.
-    fn unlocked(&mut self, store: Store) {
+    fn unlocked(&mut self, store: Store, lock: Lock) {
         self.store = store;
-        let then = self.lock.as_ref().expect("the prompt is on screen").then;
-        self.lock = None;
-        match then {
+        match lock.then {
             Some(PendingSurface::Palette) => self.open_palette(),
             Some(PendingSurface::AllNotes) => self.open_all_notes(),
             None => {}
@@ -811,8 +880,13 @@ impl State {
         if !self.store_open() {
             self.edit.focused = false;
             let choosing = !Store::sealed(&self.store_path);
-            self.lock =
-                Some(Lock { field: lock_field(), choosing, refused: false, then: Some(PendingSurface::Palette) });
+            self.lock = Some(Lock {
+                field: lock_field(),
+                again: None,
+                choosing,
+                refused: None,
+                then: Some(PendingSurface::Palette),
+            });
             return;
         }
         let mut query = TextEdit::new("");
@@ -919,8 +993,13 @@ impl State {
         if !self.store_open() {
             self.edit.focused = false;
             let choosing = !Store::sealed(&self.store_path);
-            self.lock =
-                Some(Lock { field: lock_field(), choosing, refused: false, then: Some(PendingSurface::AllNotes) });
+            self.lock = Some(Lock {
+                field: lock_field(),
+                again: None,
+                choosing,
+                refused: None,
+                then: Some(PendingSurface::AllNotes),
+            });
             return;
         }
         let mut query = TextEdit::new("");
@@ -1614,30 +1693,42 @@ fn keymap_overlay(kit: &Kit) -> El {
     )
 }
 
-/// The launch's passphrase prompt (ticket 15, ADR-0004): the whole surface while the
-/// store is locked — a card over the theme's background, a title that says which
-/// passphrase it wants, the hidden field, and the refusal's message under it when one
-/// was refused. Enter submits; no chord acts; the store behind it stays sealed until its
-/// passphrase opens it, and every colour is the theme's own, as every surface's are.
-fn passphrase_surface(l: &Lock, kit: &Kit) -> El {
-    let title = if l.choosing { "choose a passphrase" } else { "unlock the store" };
-    let field = text_input(&l.field, note_style())
-        .key("passphrase-field")
-        .label("Passphrase")
+/// One passphrase field of the unlock prompt (ticket 06): the masked text in the mono at
+/// the title's scale — [`typography::passphrase_style`]'s own 56-point line is the row's
+/// height — with no box around it, its underline drawn by the caller as a hairline. The
+/// framework's secure field stays (no undo, no copy, nothing to leak), and so does Esc's
+/// behaviour from ticket 05: a prompt standing in front of a surface cancels back to the
+/// file note, a launch's own prompt swallows the key. `inactive` is the first field once
+/// `once more` stands in front of it: unfocused, out of the focus order, its mask dimmed.
+fn unlock_field(
+    key: &str,
+    label: &str,
+    edit: &TextEdit,
+    inactive: bool,
+    second: bool,
+    kit: &Kit,
+) -> El {
+    let mut field = text_input(edit, typography::passphrase_style())
+        .key(key)
+        .label(label)
         .w_full()
         .single_line()
-        // Hidden as it types (rune-edit's secure field: no undo, no copy, nothing to leak).
         .secure()
         .caret(kit.c.text_base, kit.selection())
-        .on_edit(|s: &mut State| &mut s.lock.as_mut().expect("the prompt is on screen").field)
+        .on_edit(move |s: &mut State| {
+            let lock = s.lock.as_mut().expect("the prompt is on screen");
+            if second {
+                lock.again.as_mut().expect("the second field is on screen")
+            } else {
+                &mut lock.field
+            }
+        })
         .on_input_key(|s: &mut State, ev: &KeyEvent, _: &mut Tx| {
             // Esc cancels a prompt a file note's store surface asked for (ticket 05): the
             // file keeps its place — buffer intact, its bytes on disk untouched — and the
             // caret returns to it. The launch's own prompt has nothing behind it to go
             // back to, so the key keeps its focus there, the passphrase a keypress away.
-            if ev.key == Key::Escape
-                && s.lock.as_ref().is_some_and(|l| l.then.is_some())
-            {
+            if ev.key == Key::Escape && s.lock.as_ref().is_some_and(|l| l.then.is_some()) {
                 s.lock = None;
                 s.edit.focused = true;
                 return true;
@@ -1645,40 +1736,182 @@ fn passphrase_surface(l: &Lock, kit: &Kit) -> El {
             ev.key == Key::Escape
         })
         .on_submit(|s: &mut State, _| s.submit_passphrase());
+    if inactive {
+        field = field.color(kit.c.text_muted).disabled(true);
+    }
+    field
+}
 
-    let card = col()
-        .key("passphrase-card")
-        .role("dialog")
-        .label("Passphrase")
-        .w(360.0)
-        .px(20.0)
-        .py(18.0)
-        .gap(10.0)
-        .fill(kit.c.layer_01)
-        .radius(0.0)
-        .border(1.0, kit.c.border_muted)
+/// The launch's passphrase prompt (tickets 06 and 15, ADR-0004/0007/0010): the leaf itself,
+/// not a card over it — no box, no border, nothing centred into a panel. The prompt sits on
+/// the page ground in the note's own measure and gutter: a mono eyebrow naming the store's
+/// state, the passphrase field where the note's title will sit underlined by a hairline, the
+/// hint row under the hairline naming what Enter does, `once more` and its second field once
+/// a first passphrase stands (ADR-0010), the refusal's one line in the warning ink when one
+/// was refused, and the quiet foot at the screen's foot. No button anywhere in it — Enter is
+/// the only key that acts — and every colour is the theme's own, as every surface's are.
+fn passphrase_surface(l: &Lock, kit: &Kit) -> El {
+    // The eyebrow names the store's state: the sealed store waiting to be opened, or the
+    // first launch choosing the passphrase it will be sealed with.
+    let eyebrow = if l.choosing { "tabula · first launch" } else { "tabula · sealed" };
+    // The hint row: what the prompt wants at its left, the key that acts at its right —
+    // which field's Enter it is, following the prompt's own state.
+    let want = if l.choosing { "choose a passphrase" } else { "unlock the store" };
+    let acts = if !l.choosing {
+        "↵ unlock"
+    } else if l.again.is_some() {
+        "↵ seal the store"
+    } else {
+        "↵ next"
+    };
+    let hint = row()
+        .key("unlock-hint-row")
+        .w_full()
+        .justify_between()
         .child(
-            text(title)
-                .key("passphrase-title")
+            text(want)
+                .key("unlock-hint")
                 .font(status_style())
-                .color(kit.c.text_base),
+                .color(kit.c.text_muted),
         )
-        .child(field)
-        .children(l.refused.then(|| {
-            let message = if l.choosing { "a passphrase is needed" } else { "wrong passphrase" };
-            text(message)
-                .key("passphrase-refused")
+        .child(
+            text(acts)
+                .key("unlock-key")
                 .font(status_style())
-                .color(kit.c.text_accent)
-        }));
+                .color(kit.c.text_muted),
+        );
+
+    // The first field, going quiet behind `once more` while the second is on screen, its
+    // hairline under it — the field's only frame, the one line where a note's title rules.
+    let first = col()
+        .key("passphrase-first")
+        .w_full()
+        .child(unlock_field(
+            "passphrase-field",
+            "Passphrase",
+            &l.field,
+            l.again.is_some(),
+            false,
+            kit,
+        ))
+        .child(el().key("passphrase-hairline").w_full().h(1.0).fill(kit.c.border_base));
+
+    // The leaf's text column: the eyebrow, then the field where the title will sit, and
+    // under its hairline the refusal's one line (when a passphrase was refused) and the hint
+    // row. `once more` takes the hint row under the second field's own hairline instead.
+    let mut column = col()
+        .key("unlock-leaf")
+        .w(typography::MEASURE)
+        .shrink()
+        .px(typography::NOTE_MARGIN)
+        .pt(typography::NOTE_TOP)
+        .gap(18.0)
+        .child(
+            text(eyebrow)
+                .key("unlock-eyebrow")
+                .font(status_style())
+                .color(kit.c.text_muted),
+        )
+        .child(first);
+    if l.again.is_some() {
+        // `once more` (ADR-0010): the first passphrase stands, the second confirms it — its
+        // empty state saying what it wants — and Enter on it seals the store under them both.
+        column = column
+            .child(
+                text("once more")
+                    .key("unlock-once-more")
+                    .font(status_style())
+                    .color(kit.c.text_muted),
+            )
+            .child(
+                col()
+                    .key("passphrase-second")
+                    .w_full()
+                    .child(
+                        unlock_field(
+                            "passphrase-again",
+                            "Passphrase, once more",
+                            l.again.as_ref().expect("the second field is on screen"),
+                            false,
+                            true,
+                            kit,
+                        )
+                        .placeholder("type it again", kit.c.text_muted)
+                        .placeholder_font(status_style().italic()),
+                    )
+                    .child(
+                        el()
+                            .key("passphrase-again-hairline")
+                            .w_full()
+                            .h(1.0)
+                            .fill(kit.c.border_base),
+                    ),
+            )
+            .child(hint);
+    } else {
+        // The refusal's one line (ticket 06): the warning ink, directly under the hairline —
+        // and the field keeps its place above it.
+        column = column
+            .children(l.refused.map(|why| {
+                let message = match why {
+                    Refusal::Wrong => "that passphrase does not open this store",
+                    Refusal::Empty => "a passphrase is needed",
+                    Refusal::Mismatch => "the two passphrases do not match",
+                };
+                text(message)
+                    .key("passphrase-refused")
+                    .font(status_style())
+                    .color(kit.c.warning.fg)
+            }))
+            .child(hint);
+    }
+
+    // The quiet foot: the screen's last line, faint mono at both ends and nothing between —
+    // and it says what the surface is, that no button is anywhere on it.
+    let foot = row()
+        .key("unlock-foot-row")
+        .w_full()
+        .h(STATUS_LINE_HEIGHT)
+        .center_y()
+        .justify_center()
+        .child(
+            row()
+                .key("unlock-foot")
+                .w(typography::MEASURE)
+                .shrink()
+                .px(typography::NOTE_MARGIN)
+                .justify_between()
+                .center_y()
+                .child(
+                    text("one field, then the leaf")
+                        .key("unlock-foot-left")
+                        .font(status_style())
+                        .color(kit.c.text_faint),
+                )
+                .child(
+                    text("no button")
+                        .key("unlock-foot-right")
+                        .font(status_style())
+                        .color(kit.c.text_faint),
+                ),
+        );
 
     col()
         .key("unlock")
         .w_full()
         .h_full()
         .fill(kit.c.bg_base)
-        .center()
-        .child(card)
+        .child(
+            // The measure centres in whatever room the window gives (ticket 09), exactly as
+            // the note's own column does: the prompt's left gutter is the note's.
+            row()
+                .key("unlock-page")
+                .w_full()
+                .grow(1.0)
+                .justify_center()
+                .child(column),
+        )
+        .child(foot)
 }
 
 /// Whether the Palette's query fuzzy-matches a command's name — the same looseness the fuzzy
@@ -2512,16 +2745,51 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         gallery_scene(s, ThemeId::Gruvbox);
         s.open_theme_picker();
     }),
-    // Ticket 15's surfaces: the launch prompt as it appears unlocking a sealed store, and
-    // the refusal under the field once a passphrase was wrong. Pinned by hand — a scene's
-    // state is the unlocked one, so the prompt is put on it.
+    // Tickets 15 and 06's surfaces, the prompt drawn as the leaf: the launch prompt as it
+    // appears unlocking a sealed store; the refusal under the hairline once a passphrase was
+    // wrong; the first launch choosing its passphrase; and `once more` (ADR-0010), the second
+    // field after the first Enter. Pinned by hand — a scene's state is the unlocked one, so
+    // the prompt is put on it.
     ("unlock", |s| {
-        s.lock = Some(Lock { field: lock_field(), choosing: false, refused: false, then: None });
+        s.lock = Some(Lock {
+            field: lock_field(),
+            again: None,
+            choosing: false,
+            refused: None,
+            then: None,
+        });
     }),
     ("unlock-refused", |s| {
         let mut field = lock_field();
         field.replace_text("wax and lan");
-        s.lock = Some(Lock { field, choosing: false, refused: true, then: None });
+        s.lock = Some(Lock {
+            field,
+            again: None,
+            choosing: false,
+            refused: Some(Refusal::Wrong),
+            then: None,
+        });
+    }),
+    ("unlock-first", |s| {
+        s.lock = Some(Lock {
+            field: lock_field(),
+            again: None,
+            choosing: true,
+            refused: None,
+            then: None,
+        });
+    }),
+    ("unlock-once-more", |s| {
+        let mut field = lock_field();
+        field.replace_text("wax and lanterns");
+        field.focused = false;
+        s.lock = Some(Lock {
+            field,
+            again: Some(lock_field()),
+            choosing: true,
+            refused: None,
+            then: None,
+        });
     }),
 ];
 
@@ -5155,10 +5423,12 @@ mod tests {
         );
     }
 
-    /// The launch over a sealed store, end to end (ticket 15): the prompt is the whole
-    /// surface, no chord acts over it, a wrong passphrase refuses cleanly — the message
-    /// says so and the store file is byte for byte what it was — and the right passphrase
-    /// opens Focus mode with the store's notes findable again.
+    /// The launch over a sealed store, end to end (tickets 15 and 06): the prompt is the
+    /// whole surface — the leaf itself, eyebrow, hint, foot and no button anywhere — no
+    /// chord acts over it, a wrong passphrase refuses cleanly — the one line under the
+    /// hairline says so, the field keeps its place, and the store file is byte for byte what
+    /// it was — and the right passphrase opens Focus mode with the store's notes findable
+    /// again.
     #[test]
     fn a_launch_over_a_sealed_store_prompts_unlocks_and_refuses_cleanly() {
         let dir = TempDir::new().unwrap();
@@ -5171,10 +5441,48 @@ mod tests {
         let mut rt = rt_with(State::launch(&db, None), typography::WINDOW);
         assert!(rt.find("passphrase-field").is_some(), "the launch opens on the passphrase prompt");
         assert!(rt.find("focus-mode").is_none(), "no note surface exists behind it");
+
+        // The prompt wears the leaf (ticket 06): the eyebrow names the sealed store, the hint
+        // row names what it wants and the key that acts, the foot is the quiet line, and no
+        // button is anywhere on the surface.
         assert_eq!(
-            element(&rt, "passphrase-title").text.as_deref(),
+            element(&rt, "unlock-eyebrow").text.as_deref(),
+            Some("tabula · sealed"),
+            "a sealed store says so in the eyebrow"
+        );
+        assert_eq!(
+            element(&rt, "unlock-hint").text.as_deref(),
             Some("unlock the store"),
-            "a sealed store asks to be unlocked"
+            "the hint row says what the prompt wants"
+        );
+        assert_eq!(
+            element(&rt, "unlock-key").text.as_deref(),
+            Some("↵ unlock"),
+            "and names the key that acts"
+        );
+        assert_eq!(
+            element(&rt, "unlock-foot-left").text.as_deref(),
+            Some("one field, then the leaf")
+        );
+        assert_eq!(element(&rt, "unlock-foot-right").text.as_deref(), Some("no button"));
+        assert!(
+            !rt.elements().into_iter().any(|e| e.role == "button"),
+            "no button anywhere in the unlock prompt"
+        );
+        // The field sits on the page ground where the note's title will sit: the row is its
+        // own 56 points, its hairline under it, and the measure's gutter is the note's own.
+        let field = rt.presented("passphrase-field").expect("the field is presented").0;
+        assert!((field[3] - 56.0).abs() < 0.5, "the field's row is roughly 56 points tall");
+        let hairline = rt.presented("passphrase-hairline").expect("the hairline is presented").0;
+        assert_eq!(hairline[3], 1.0, "the field's underline is a 1-point hairline");
+        assert!(
+            (hairline[1] - (field[1] + field[3])).abs() < 0.5,
+            "the hairline is the field's underline, directly under it"
+        );
+        assert_eq!(
+            rt.find("unlock-eyebrow").expect("the eyebrow is findable").0,
+            rt.find("passphrase-field").expect("the field is findable").0,
+            "the eyebrow and the field share the note's measure and gutter"
         );
 
         // No chord opens anything over the prompt.
@@ -5184,15 +5492,21 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("keymap-overlay").is_none(), "not even the keymap overlay's key");
 
-        // A wrong passphrase refuses cleanly.
+        // A wrong passphrase refuses cleanly (ticket 06): the one line under the hairline,
+        // in the warning ink, and the store file is byte for byte what it was.
         let before = std::fs::read(&db).unwrap();
         type_keys(&mut rt, "not the passphrase");
         press(&mut rt, Key::Enter);
-        assert!(rt.find("passphrase-field").is_some(), "the prompt stays");
+        assert!(rt.find("passphrase-field").is_some(), "the field keeps its place");
         assert_eq!(
             element(&rt, "passphrase-refused").text.as_deref(),
-            Some("wrong passphrase"),
+            Some("that passphrase does not open this store"),
             "the refusal says what it was"
+        );
+        assert_eq!(
+            element(&rt, "passphrase-refused").text_color,
+            Some(rt.state.theme.kit().c.warning.fg),
+            "the refusal is the one line in the warning ink"
         );
         assert_eq!(std::fs::read(&db).unwrap(), before, "the refusal wrote nothing");
 
@@ -5210,20 +5524,32 @@ mod tests {
         );
     }
 
-    /// A first launch chooses the passphrase (ticket 15, ADR-0004): the prompt says so, Enter
-    /// on an empty field refuses — the store is never sealed to nothing, and never created
-    /// by a refusal — and the chosen passphrase creates the store sealed: the file at rest
-    /// holds no readable byte of the note typed into it, and no other passphrase opens it.
+    /// A first launch chooses the passphrase, typed twice (tickets 15 and 06, ADR-0004 and
+    /// ADR-0010): the eyebrow says it is a first launch, Enter on an empty field refuses —
+    /// the store is never sealed to nothing, and never created by a refusal — and the first
+    /// Enter stands the passphrase behind `once more` before the second seals the store under
+    /// them both: the file at rest holds no readable byte of the note typed into it, and no
+    /// other passphrase opens it.
     #[test]
-    fn a_first_launch_chooses_the_passphrase_and_the_store_is_opaque_at_rest() {
+    fn a_first_launch_chooses_the_passphrase_twice_and_the_store_is_opaque_at_rest() {
         let dir = TempDir::new().unwrap();
         let db = dir.path().join("notes.db");
 
         let mut rt = rt_with(State::launch(&db, None), typography::WINDOW);
         assert_eq!(
-            element(&rt, "passphrase-title").text.as_deref(),
+            element(&rt, "unlock-eyebrow").text.as_deref(),
+            Some("tabula · first launch"),
+            "a store that does not exist says so in the eyebrow"
+        );
+        assert_eq!(
+            element(&rt, "unlock-hint").text.as_deref(),
             Some("choose a passphrase"),
-            "a store that does not exist asks for its passphrase to be chosen"
+            "the hint row says what the prompt wants"
+        );
+        assert_eq!(
+            element(&rt, "unlock-key").text.as_deref(),
+            Some("↵ next"),
+            "and the key that acts is the one that moves to the second field"
         );
         press(&mut rt, Key::Enter);
         assert_eq!(
@@ -5233,9 +5559,28 @@ mod tests {
         );
         assert!(!db.exists(), "the refusal created no store");
 
+        // The first Enter stands the passphrase: `once more` appears, the first field goes
+        // quiet, and only the second Enter seals the store under them both.
         type_keys(&mut rt, PASSPHRASE);
         press(&mut rt, Key::Enter);
-        assert!(rt.find("focus-mode").is_some(), "the chosen passphrase opens the store it seals");
+        assert!(rt.find("passphrase-again").is_some(), "the second field appears after the first Enter");
+        assert_eq!(
+            element(&rt, "unlock-once-more").text.as_deref(),
+            Some("once more"),
+            "the second field is labelled once more"
+        );
+        assert_eq!(
+            element(&rt, "unlock-key").text.as_deref(),
+            Some("↵ seal the store"),
+            "the key that acts is now the one that seals"
+        );
+        assert!(!element(&rt, "passphrase-field").focused, "the first field goes quiet");
+        assert!(element(&rt, "passphrase-again").focused, "the second field takes the keystrokes");
+        assert!(rt.find("focus-mode").is_none(), "nothing is sealed yet — one Enter is not enough");
+
+        type_keys(&mut rt, PASSPHRASE);
+        press(&mut rt, Key::Enter);
+        assert!(rt.find("focus-mode").is_some(), "the confirmed passphrase opens the store it seals");
 
         // A note typed into the unlocked app is opaque on disk (ADR-0004).
         type_keys(&mut rt, "# wax tablets");
@@ -5256,6 +5601,58 @@ mod tests {
         assert!(
             matches!(Store::open(&db, "another hand entirely"), Err(StoreError::WrongPassphrase)),
             "and no other passphrase does"
+        );
+    }
+
+    /// A first run's mismatch (ticket 06, ADR-0010): the second field typed differently
+    /// from the first refuses — the one line under the hairline says so — and the choice
+    /// starts over: the second field goes away, the first keeps its place, cleared, and the
+    /// passphrase is typed again from it. The store is never created by a refusal, and the
+    /// launch's own prompt swallows Esc (ticket 05) — there is nothing behind it.
+    #[test]
+    fn a_first_runs_mismatch_refuses_and_starts_the_choice_over() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("notes.db");
+
+        let mut rt = rt_with(State::launch(&db, None), typography::WINDOW);
+        press(&mut rt, Key::Escape);
+        assert!(
+            rt.find("passphrase-field").is_some(),
+            "Esc leaves the launch's own prompt be — there is nothing behind it to cancel back to"
+        );
+
+        type_keys(&mut rt, PASSPHRASE);
+        press(&mut rt, Key::Enter);
+        assert!(rt.find("passphrase-again").is_some(), "once more is on screen");
+
+        // The second field typed differently refuses, and the choice starts over.
+        type_keys(&mut rt, "another hand entirely");
+        press(&mut rt, Key::Enter);
+        assert_eq!(
+            element(&rt, "passphrase-refused").text.as_deref(),
+            Some("the two passphrases do not match"),
+            "the refusal names the mismatch"
+        );
+        assert!(rt.find("passphrase-again").is_none(), "the second field goes away");
+        assert!(rt.find("passphrase-field").is_some(), "the first field keeps its place");
+        assert!(element(&rt, "passphrase-field").focused, "and takes the keystrokes again");
+        assert_eq!(
+            element(&rt, "unlock-key").text.as_deref(),
+            Some("↵ next"),
+            "the hint row names the first field's key again"
+        );
+        assert!(!db.exists(), "a mismatch seals nothing");
+
+        // Retyped and confirmed: the store opens sealed under the passphrase alone.
+        type_keys(&mut rt, PASSPHRASE);
+        press(&mut rt, Key::Enter);
+        assert!(rt.find("passphrase-again").is_some(), "once more again");
+        type_keys(&mut rt, PASSPHRASE);
+        press(&mut rt, Key::Enter);
+        assert!(rt.find("focus-mode").is_some(), "the store opens once the passphrase is confirmed");
+        assert!(
+            matches!(Store::open(&db, "another hand entirely"), Err(StoreError::WrongPassphrase)),
+            "the mismatched passphrase never sealed anything"
         );
     }
 
@@ -5304,9 +5701,11 @@ mod tests {
     fn a_store_launch_lands_on_a_blank_leaf_never_the_note_typed_last() {
         let dir = TempDir::new().unwrap();
         let db = dir.path().join("notes.db");
-        // One session: unlock, type a note, let it save.
+        // One session: choose (typed twice, ADR-0010), type a note, let it save.
         {
             let mut rt = rt_with(State::launch(&db, None), typography::WINDOW);
+            type_keys(&mut rt, PASSPHRASE);
+            press(&mut rt, Key::Enter);
             type_keys(&mut rt, PASSPHRASE);
             press(&mut rt, Key::Enter);
             type_keys(&mut rt, "# wax tablets");
@@ -5334,6 +5733,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db = dir.path().join("notes.db");
         let mut rt = rt_with(State::launch(&db, None), typography::WINDOW);
+        type_keys(&mut rt, PASSPHRASE);
+        press(&mut rt, Key::Enter);
         type_keys(&mut rt, PASSPHRASE);
         press(&mut rt, Key::Enter);
 
