@@ -39,7 +39,11 @@
 //! from a file note — the Palette (`Ctrl+P`), the All Notes list (`Ctrl+O`) — asks for the
 //! passphrase at that moment, in place; cancelling returns to the file untouched. The
 //! Palette still searches database notes once unlocked; switching to one flushes the file
-//! first (spec, "File mode"). A path that will not read is a clean error before any window
+//! first (spec, "File mode"). A file note wears its `file` chip in the status line (ticket
+//! 10) — mono, on a 1px border at the design's one 3px radius besides key caps, ahead of
+//! the title — and its markdown export writes straight back to its own file with no dialog
+//! at all, the status line echoing `in place · <path>` in mono until the next keystroke
+//! takes it away. A path that will not read is a clean error before any window
 //! opens.
 //!
 //! Tests drive this same app headlessly through Rune's in-test `Runtime`, no display needed
@@ -71,8 +75,8 @@
 //! then asks for a destination through the native save dialog, its default file name the
 //! note's title, slugified ([`tabula_core::export`]), and the answered path receives the
 //! export, written atomically. The buffer flushes before the dialog asks, so the export
-//! and the store — or, in File mode (GLOSSARY), the file — hold the same bytes; File
-//! mode's export is export-as elsewhere, its own file untouched. Cancelling writes nothing,
+//! and the store hold the same bytes; a file note's markdown export skips the dialog
+//! entirely and writes in place instead (ticket 10). Cancelling writes nothing,
 //! and the note is exactly where it was.
 
 //! The Palette's one command (ticket 07): a query that fuzzy-matches "backup" pins the
@@ -256,6 +260,11 @@ struct State {
     dirty: bool,
     /// The app-clock seconds (Rune's virtual clock headlessly) the unsaved change landed.
     dirty_since: Option<f64>,
+    /// The in-place export's echo (ticket 10): the file note's own path once its markdown
+    /// export has written the buffer back in place — the status line carries `in place ·
+    /// <path>` in mono, the word on the accent and the path in the faintest ink — until the
+    /// next keystroke into the note takes it away.
+    echo: Option<PathBuf>,
     /// The Palette (GLOSSARY) while open.
     palette: Option<Palette>,
     /// The All Notes list (GLOSSARY) while open.
@@ -557,6 +566,7 @@ impl State {
             buffer: Buffer::Store { note_id: None },
             dirty: false,
             dirty_since: None,
+            echo: None,
             palette: None,
             all_notes: None,
             overlay: false,
@@ -662,6 +672,9 @@ impl State {
         self.mount_focused(0);
         self.undo.clear();
         self.redo.clear();
+        // A note switch takes the in-place export's echo with it (ticket 10): the echo names
+        // the file just written, never the note now open.
+        self.echo = None;
     }
 
     /// `Ctrl+N` (ticket 05, spec "Launch behaviour"): the buffer saves first — whatever the
@@ -835,12 +848,20 @@ impl State {
 
     /// The markdown export's half of the picker (ticket 12): the stored source itself, byte
     /// for byte, to wherever the native save dialog names (spec, "Export"). The buffer
-    /// flushes first, so the bytes the dialog answers with are exactly the bytes the store —
-    /// or, in File mode (GLOSSARY), the file — holds, and the dialog's default file name is
-    /// the note's title, slugified ([`export::file_name`]). The dialog's answer writes the
-    /// export atomically on a later frame; cancelling writes nothing, and the note is
-    /// exactly where it was.
+    /// flushes first, so the bytes the dialog answers with are exactly the bytes the store
+    /// holds, and the dialog's default file name is the note's title, slugified
+    /// ([`export::file_name`]). The dialog's answer writes the export atomically on a later
+    /// frame; cancelling writes nothing, and the note is exactly where it was. A file note
+    /// never gets this far (ticket 10): [`State::export_in_place`] answers instead — no
+    /// dialog, the file the note already is.
     fn export(&mut self, tx: &mut Tx) {
+        // A file note's markdown export is a write, not a question (ticket 10): straight
+        // back to the file the note already is, atomically and byte for byte, and the status
+        // line says so in place.
+        if matches!(self.buffer, Buffer::File { .. }) {
+            self.export_in_place();
+            return;
+        }
         self.save();
         self.sync_focused();
         let source = self.source();
@@ -861,6 +882,27 @@ impl State {
                 Err(e) => eprintln!("tabula: the export dialog failed: {e}"),
             }
         });
+    }
+
+    /// The file note's own export (ticket 10, user story 10): in place, with no dialog —
+    /// the buffer flushes first so the bytes written are the bytes on screen, then the write
+    /// goes through the existing file-mode path, atomically and byte for byte, the store's
+    /// rows never touched. The status line echoes `in place · <path>` afterwards ([`State::echo`])
+    /// and the next keystroke takes it away.
+    fn export_in_place(&mut self) {
+        let path = match &self.buffer {
+            Buffer::File { path } => path.clone(),
+            // A store note exports through the dialog; the caller checks before coming here.
+            Buffer::Store { .. } => return,
+        };
+        self.sync_focused();
+        let source = self.source();
+        if let Err(e) = file_mode::save_source(&path, &source) {
+            eprintln!("tabula: exporting the note to {} failed: {e}", path.display());
+        }
+        self.dirty = false;
+        self.dirty_since = None;
+        self.echo = Some(path);
     }
 
     /// The PDF export's half of the picker (ticket 13): the same save flow as markdown —
@@ -1519,6 +1561,9 @@ fn block_editor(s: &State, kit: &Kit) -> El {
             s.sync_focused();
             s.dirty = true;
             s.redo.clear();
+            // The next keystroke takes the in-place export's echo away (ticket 10): the
+            // status line's word belongs to the write it answered, not to what follows.
+            s.echo = None;
         })
         .on_input_key(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| {
             // `?` is the keymap's one plain key (spec, "Keymap"): it opens the keymap overlay
@@ -1587,9 +1632,14 @@ fn block_editor(s: &State, kit: &Kit) -> El {
 }
 
 /// The status line (GLOSSARY): the note's title and save-state dot at the left end, the word
-/// count and the `?` hint at the right, nothing else. The dot is bright while the buffer holds
+/// count and the `?` hint at the right, nothing else — except that a file note (GLOSSARY)
+/// wears its `file` chip ahead of the title (ticket 10): mono, on a 1px line at the design's
+/// one 3px radius besides key caps, no fill. The dot is bright while the buffer holds
 /// keystrokes the store does not have, dim once they are written (spec, "Status line"); the
-/// strip and everything in it carries the active theme's palette (ticket 08).
+/// strip and everything in it carries the active theme's palette (ticket 08). After an
+/// in-place export (ticket 10) the line echoes `in place · <path>` after the title, the
+/// word on the accent and the path in the faintest ink, until the next keystroke takes it
+/// away — the one place the write's answer is written.
 fn status_line(s: &State, kit: &Kit, source: &str) -> El {
     let title = derive_title(source);
     let shown = if title.is_empty() { "untitled" } else { title.as_str() };
@@ -1612,6 +1662,25 @@ fn status_line(s: &State, kit: &Kit, source: &str) -> El {
                 // muted text are its two looks, never colours of their own.
                 .fill(if s.dirty { kit.c.text_base } else { kit.c.text_muted }),
         )
+        // The file note's chip (ticket 10): the one word that says which notes live in the
+        // store and which are the user's own on disk (user story 9) — mono at the line's own
+        // size, the theme's base ink, on a 1px border at the one 3px radius the design allows
+        // besides key caps, no fill. A store note never shows it.
+        .children(matches!(s.buffer, Buffer::File { .. }).then(|| {
+            el()
+                .key("file-chip")
+                .label("file")
+                .radius(3.0)
+                .border(1.0, kit.c.border_base)
+                .px(5.0)
+                .center_y()
+                .child(
+                    text("file")
+                        .key("file-chip-text")
+                        .font(status_style())
+                        .color(kit.c.text_base),
+                )
+        }))
         .child(
             text(shown)
                 .key("status-title")
@@ -1619,7 +1688,29 @@ fn status_line(s: &State, kit: &Kit, source: &str) -> El {
                 .color(kit.c.text_muted)
                 .mr(12.0)
                 .truncate(),
-        );
+        )
+        // The in-place export's echo (ticket 10): `in place · <path>`, the word on the accent
+        // and the path in the faintest ink, mono like the rest of the line, gone on the next
+        // keystroke.
+        .children(s.echo.as_ref().map(|path| {
+            row()
+                .key("export-echo")
+                .gap(6.0)
+                .center_y()
+                .shrink()
+                .child(
+                    text("in place")
+                        .key("echo-in-place")
+                        .font(status_style())
+                        .color(kit.c.text_accent),
+                )
+                .child(
+                    text(format!("· {}", path.display()))
+                        .key("echo-path")
+                        .font(status_style())
+                        .color(kit.c.text_faint),
+                )
+        }));
 
     let right = row()
         .key("status-right")
@@ -5906,36 +5997,125 @@ mod tests {
         );
     }
 
-    /// File mode's export-as elsewhere (ticket 12's third box): Ctrl+E exports the buffer to
-    /// the dialog's answer — the export holds the file's bytes — while the file itself and the
-    /// store are exactly where they were.
+    /// A file note's export writes in place (ticket 10, user story 10): no dialog ever opens —
+    /// the buffer flushes into its own file through the file-mode path, atomically and byte
+    /// for byte — and the status line echoes `in place · <path>`, the word on the accent and
+    /// the path in the faintest ink, until the next keystroke takes it away. The store is
+    /// never written on the way.
     #[test]
-    fn file_mode_exports_as_elsewhere_without_touching_the_file() {
+    fn a_file_notes_export_writes_in_place_with_no_dialog_and_the_status_line_echoes_it() {
         let dir = TempDir::new().unwrap();
-        let source = "---\ntitle: wax tablets\n---\n\nwipe, write, wipe.\n";
+        let source = "# wax tablets\n\nwipe, write, wipe.\n";
         let mut rt = rt_over_file(&dir, "note.md", source);
+        let kit = rt.state.theme.kit();
+
+        press(&mut rt, Key::End); // the loaded buffer's cursor sits at its first byte
+        type_keys(&mut rt, " again"); // typed, not yet flushed
+        rt.frame(0.1); // inside the debounce: the file does not have it yet
 
         cmd(&mut rt, 'e');
         press(&mut rt, Key::Enter); // markdown, the chosen row as the picker opens
-        let (kind, options) = rt.file_dialog().expect("Ctrl+E opened the save dialog");
-        assert_eq!(kind, FileDialogKind::Save);
-        assert_eq!(options.file_name.as_deref(), Some("wax-tablets.md"));
-
-        let elsewhere = dir.path().join("elsewhere.md");
-        rt.resolve_file_dialog(Some(elsewhere)).unwrap();
         rt.frame(1.0 / 60.0);
 
-        assert_eq!(file_bytes(&dir, "note.md"), source, "the buffer's own file is exactly where it was");
+        assert!(
+            rt.file_dialog().is_none(),
+            "no dialog: the export of a note the user already owns is a write, not a question"
+        );
         assert_eq!(
-            std::fs::read_to_string(dir.path().join("elsewhere.md")).unwrap(),
-            source,
-            "the export-as holds the same bytes elsewhere"
+            file_bytes(&dir, "note.md"),
+            "# wax tablets again\n\nwipe, write, wipe.\n",
+            "the export wrote the file in place — the bytes on screen are the bytes on disk"
+        );
+        assert_eq!(
+            element(&rt, "echo-in-place").text.as_deref(),
+            Some("in place"),
+            "the status line echoes the write"
+        );
+        assert_eq!(
+            element(&rt, "echo-in-place").text_color,
+            Some(kit.c.text_accent),
+            "the echoed word is on the theme's one accent"
+        );
+        let echo_path = element(&rt, "echo-path");
+        let echoed = echo_path.text.as_deref().expect("the path is echoed");
+        assert!(echoed.ends_with("note.md"), "the echoed path is the file's own: {echoed}");
+        assert_eq!(
+            element(&rt, "echo-path").text_color,
+            Some(kit.c.text_faint),
+            "the echoed path is in the faintest ink"
         );
         assert_eq!(
             file_session_store(&dir).note_count().expect("the count reads"),
             0,
             "no store write happened on the way"
         );
+
+        // The next keystroke takes the echo away.
+        type_keys(&mut rt, "!");
+        assert!(rt.find("echo-in-place").is_none(), "the echo clears on the next keystroke");
+        assert_eq!(note_text(&rt), "# wax tablets again!", "the keystroke landed in the note");
+    }
+
+    /// A typed-then-exported file note's bytes are the bytes on screen (ticket 10): the
+    /// export flushes the buffer first, so across blocks the file receives exactly what the
+    /// editor holds — block separators and all — with nothing lost to the debounce.
+    #[test]
+    fn a_typed_then_exported_file_notes_bytes_match_what_is_on_screen() {
+        let dir = TempDir::new().unwrap();
+        let mut rt = rt_over_file(&dir, "note.md", "");
+
+        type_keys(&mut rt, "harbor");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "lights");
+        rt.frame(0.1); // inside the debounce: nothing is written yet
+        assert_eq!(file_bytes(&dir, "note.md"), "", "nothing is written yet");
+
+        cmd(&mut rt, 'e');
+        press(&mut rt, Key::Enter); // markdown, the chosen row as the picker opens
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(
+            file_bytes(&dir, "note.md"),
+            "harbor\n\nlights",
+            "the file holds exactly the two blocks on screen, separator and all"
+        );
+        assert_eq!(note_text(&rt), "lights", "the focused block still shows its raw source");
+    }
+
+    /// A file note wears its chip (ticket 10, user story 9): mono `file` on a 1px line at the
+    /// design's one 3px radius besides key caps, no fill, ahead of the title — and a store
+    /// note never shows it. The title still leads the line behind it: the chip is one added
+    /// word, the line not reorganised.
+    #[test]
+    fn a_file_note_wears_the_file_chip_and_a_store_note_never_does() {
+        let dir = TempDir::new().unwrap();
+        let rt = rt_over_file(&dir, "note.md", "# wax tablets\n\nwipe, write, wipe.\n");
+        let kit = rt.state.theme.kit();
+
+        assert_eq!(
+            element(&rt, "file-chip-text").text.as_deref(),
+            Some("file"),
+            "the chip reads 'file'"
+        );
+        assert_eq!(
+            element(&rt, "file-chip-text").text_color,
+            Some(kit.c.text_base),
+            "the word is the theme's base ink, mono 11.5 like the rest of the line"
+        );
+        let chip = element(&rt, "file-chip");
+        assert_eq!(chip.radius, 3.0, "the chip's 3px radius is the one the design allows besides key caps");
+        assert_eq!(chip.fill, Color::TRANSPARENT, "no fill behind it");
+        // The chip sits ahead of the title, the dot keeping its place at the left end.
+        let [chip_x, _, _, _] = chip.rect;
+        let [title_x, _, _, _] = element(&rt, "status-title").rect;
+        let [dot_x, _, _, _] = element(&rt, "save-dot").rect;
+        assert!(dot_x < chip_x, "the save dot keeps its place at the left end");
+        assert!(chip_x < title_x, "the chip leads the title");
+
+        // A store note never shows it.
+        let store = rt_over(&TempDir::new().unwrap());
+        assert!(store.find("file-chip").is_none(), "a store note wears no chip");
+        assert!(store.find("echo-in-place").is_none(), "and carries no echo");
     }
 
     /// Cancelling the save dialog writes nothing (ticket 12): no file lands anywhere, the
