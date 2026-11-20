@@ -28,10 +28,14 @@
 //! first through the editor's history.
 //!
 //! **File mode** (GLOSSARY): `tabula path/to/note.md` opens that file as the buffer instead of
-//! the SQLite store — edits save straight back to the file, atomically and byte for byte,
-//! frontmatter and all, and the store's note rows are never written while the file buffer is
-//! open. The Palette still searches database notes; switching to one flushes the file first
-//! (spec, "File mode"). A path that will not read is a clean error before any window opens.
+//! the SQLite store — with no passphrase prompt at all (ADR-0007) — and edits save straight
+//! back to the file, atomically and byte for byte, frontmatter and all, while the store's
+//! note rows are never written and the store itself stays sealed. A store surface invoked
+//! from a file note — the Palette (`Ctrl+P`), the All Notes list (`Ctrl+O`) — asks for the
+//! passphrase at that moment, in place; cancelling returns to the file untouched. The
+//! Palette still searches database notes once unlocked; switching to one flushes the file
+//! first (spec, "File mode"). A path that will not read is a clean error before any window
+//! opens.
 //!
 //! Tests drive this same app headlessly through Rune's in-test `Runtime`, no display needed
 //! (spec, "Testing Decisions"): assertions read what is on screen and what is in the store,
@@ -76,12 +80,15 @@
 //! The store is sealed at rest (ticket 15, ADR-0004): one passphrase — no YubiKey —
 //! stretches through Argon2id and seals the whole database file under XChaCha20-Poly1305,
 //! so the file on disk holds no readable byte of any note, and a backup snapshot is sealed
-//! the same way. Every launch prompts: a first launch — or a store from before encryption
-//! — chooses the passphrase the store will be sealed with; every later one unlocks. A
-//! wrong passphrase refuses cleanly — the prompt says so and the store file never changes
-//! — and the decrypted database lives only in memory, re-sealed whole on every save, so no
-//! plaintext ever sits on disk. A path argument's file waits for the unlock and opens as
-//! the buffer the moment the store does.
+//! the same way. A store launch prompts (ticket 05, ADR-0007): a first launch — or a store
+//! from before encryption — chooses the passphrase the store will be sealed with; every
+//! later one unlocks; either way the leaf that follows is blank — never the note typed
+//! last. A wrong passphrase refuses cleanly — the prompt says so and the store file never
+//! changes — and the decrypted database lives only in memory, re-sealed whole on every
+//! save, so no plaintext ever sits on disk. A file launch never prompts at all (ADR-0007):
+//! the file opens at the caret and the store stays sealed until one of its surfaces — the
+//! Palette, the All Notes list — asks for it, the unlock prompt appearing in place and
+//! cancelling returning to the file untouched.
 
 //! The typography (ticket 09) is deliberate, pure data too ([`crate::typography`]): the
 //! prose sans is Inter and the code mono IBM Plex Mono, the four faces embedded so the app
@@ -198,12 +205,11 @@ struct State {
     /// The one file the store is sealed in (ADR-0004): what the launch's passphrase
     /// prompt opens, once it is answered — the store's own path while it is open.
     store_path: PathBuf,
-    /// The launch's passphrase prompt while the store is locked (ticket 15): `None`
-    /// once the store is open, and every other surface lives behind it.
+    /// The store's passphrase prompt while it is sealed (ticket 15): the launch's first
+    /// screen, and — behind a file note (ticket 05) — the prompt a store surface asks
+    /// for, [`Lock::then`] naming the surface it is standing in front of. `None` once the
+    /// store is open, and every other surface lives behind it.
     lock: Option<Lock>,
-    /// The `.md` file a path argument asked for (GLOSSARY, File mode): held while the
-    /// passphrase prompt is answered, opened as the buffer the moment the store is.
-    pending_file: Option<PathBuf>,
     /// Where the open note's saves go (GLOSSARY: File mode).
     buffer: Buffer,
     /// The buffer holds keystrokes the store does not have yet.
@@ -272,11 +278,23 @@ struct ThemePicker {
     selected: usize,
 }
 
+/// The store surface a file note's unlock prompt is standing in front of (ticket 05,
+/// ADR-0007): what Enter opens once the passphrase is accepted — and what Esc cancels,
+/// returning to the file note untouched. The launch's own prompt carries `None`: there is
+/// nothing behind it to cancel back to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingSurface {
+    Palette,
+    AllNotes,
+}
+
 /// The launch's one surface while the store is locked (ticket 15, ADR-0004): the passphrase
 /// prompt. Choosing — a first launch, or a store from before encryption being sealed in
 /// place — types the passphrase the store will be sealed with; unlocking types the one it
 /// was sealed with. Enter submits; a refused one says why under the field, and the store
-/// file never changes until it is opened.
+/// file never changes until it is opened. From a file note (ticket 05) the same prompt is
+/// what a store surface asks for, [`Lock::then`] naming the surface Enter continues into
+/// and Esc cancels back from.
 struct Lock {
     /// The passphrase being typed, hidden as it types.
     field: TextEdit,
@@ -285,6 +303,11 @@ struct Lock {
     choosing: bool,
     /// The last submitted passphrase was refused — wrong, or empty where one is chosen.
     refused: bool,
+    /// The store surface this prompt is standing in front of (ticket 05): set when a file
+    /// note's Palette or All Notes list invoked it, opened by [`State::unlocked`] once the
+    /// passphrase is accepted. Cancelling clears the prompt and the file note keeps its
+    /// place; `None` on a launch, which has nothing to cancel back to.
+    then: Option<PendingSurface>,
 }
 
 /// The prompt's fresh passphrase field: focused, empty, waiting.
@@ -310,12 +333,13 @@ impl State {
     }
 
     /// File mode's session state (GLOSSARY), built directly — the way the tests construct a
-    /// file-mode session in one step; a windowed launch gets there through the passphrase
-    /// prompt instead ([`State::launch`], [`State::unlocked`]). The `.md` file at `file` is
-    /// the buffer, its whole source read byte for byte. The store still opens — the Palette
-    /// searches database notes over it — but while the file buffer is open, saves go to the
-    /// file and the store's note rows are never written (spec, "File mode"). A path that
-    /// will not read is an error for the caller to surface, never a fabricated buffer.
+    /// file-mode session in one step; a windowed launch gets here through [`State::launch`]
+    /// instead, which opens the file with no prompt at all (ticket 05, ADR-0007). The `.md`
+    /// file at `file` is the buffer, its whole source read byte for byte. The store still
+    /// opens — the Palette searches database notes over it — but while the file buffer is
+    /// open, saves go to the file and the store's note rows are never written (spec, "File
+    /// mode"). A path that will not read is an error for the caller to surface, never a
+    /// fabricated buffer.
     #[cfg(test)]
     fn open_file(file: &Path, store_path: &Path, passphrase: &str) -> std::io::Result<State> {
         let source = file_mode::read_source(file)?;
@@ -325,17 +349,30 @@ impl State {
         Ok(state)
     }
 
-    /// Every windowed launch (ticket 15, ADR-0004): the store is sealed at rest, so the
-    /// launch opens on its passphrase prompt — choosing a passphrase where none is sealed
-    /// yet (or a store from before encryption is being adopted), unlocking where one is.
-    /// A path argument's file waits for the unlock; its reads stay the clean errors they
-    /// always were.
+    /// Every windowed launch (tickets 15 and 05, ADR-0004, ADR-0007): a store launch is
+    /// sealed at rest, so it opens on its passphrase prompt — choosing a passphrase where
+    /// none is sealed yet (or a store from before encryption is being adopted), unlocking
+    /// where one is — and the leaf that follows is always blank, never the note typed last.
+    /// A file launch opens its file at the caret with no prompt at all: the file is the
+    /// buffer from the first frame, the placeholder store holds the surface, and the store
+    /// stays sealed until one of its surfaces asks for it. A path that will not read is
+    /// answered on stderr — the clean error it always was — and the store's own launch is
+    /// what is left.
     fn launch(store_path: &Path, pending_file: Option<PathBuf>) -> State {
-        let choosing = !Store::sealed(store_path);
         let mut state = State::over(Store::ephemeral().expect("the placeholder store opens"), "");
         state.store_path = store_path.to_owned();
-        state.lock = Some(Lock { field: lock_field(), choosing, refused: false });
-        state.pending_file = pending_file;
+        if let Some(file) = pending_file {
+            match file_mode::read_source(&file) {
+                Ok(source) => {
+                    state.load_source(&source);
+                    state.buffer = Buffer::File { path: file };
+                    return state;
+                }
+                Err(e) => eprintln!("tabula: cannot open {}: {e}", file.display()),
+            }
+        }
+        let choosing = !Store::sealed(store_path);
+        state.lock = Some(Lock { field: lock_field(), choosing, refused: false, then: None });
         state
     }
 
@@ -365,23 +402,17 @@ impl State {
     }
 
     /// The store opened by its passphrase: the prompt goes away, the placeholder store it
-    /// guarded is replaced by the real one, and the file a path argument asked for — if
-    /// any — opens as the buffer. A file that vanished since the launch's own check is
-    /// answered on stderr and the store's blank note is the buffer instead, exactly the
-    /// clean error it always was.
+    /// guarded is replaced by the real one — and the surface the prompt was standing in
+    /// front of (ticket 05) opens, exactly the one the user asked for. A launch's prompt
+    /// asks for nothing beyond the store itself, so the blank leaf is what follows.
     fn unlocked(&mut self, store: Store) {
         self.store = store;
+        let then = self.lock.as_ref().expect("the prompt is on screen").then;
         self.lock = None;
-        if let Some(file) = self.pending_file.take() {
-            match file_mode::read_source(&file) {
-                Ok(source) => {
-                    self.load_source(&source);
-                    self.buffer = Buffer::File { path: file };
-                    self.dirty = false;
-                    self.dirty_since = None;
-                }
-                Err(e) => eprintln!("tabula: cannot open {}: {e}", file.display()),
-            }
+        match then {
+            Some(PendingSurface::Palette) => self.open_palette(),
+            Some(PendingSurface::AllNotes) => self.open_all_notes(),
+            None => {}
         }
     }
 
@@ -405,7 +436,6 @@ impl State {
             store,
             store_path,
             lock: None,
-            pending_file: None,
             buffer: Buffer::Store { note_id: None },
             dirty: false,
             dirty_since: None,
@@ -514,6 +544,22 @@ impl State {
         self.mount_focused(0);
         self.undo.clear();
         self.redo.clear();
+    }
+
+    /// `Ctrl+N` (ticket 05, spec "Launch behaviour"): the buffer saves first — whatever the
+    /// open note carries is written wherever it lives — and a blank leaf takes the surface:
+    /// one empty block with the cursor in it, no note id, the note typed before it never
+    /// reloaded. A file note keeps its file: the blank leaf is a store note's, and a store
+    /// the file never unlocked stays sealed — the chord does nothing there.
+    fn new_note(&mut self) {
+        if matches!(self.buffer, Buffer::File { .. }) {
+            return;
+        }
+        self.save();
+        self.load_source("");
+        self.buffer = Buffer::Store { note_id: None };
+        self.dirty = false;
+        self.dirty_since = None;
     }
 
     /// Whether Enter at the focused block's end keeps breaking lines inside it: an unclosed
@@ -746,10 +792,29 @@ impl State {
         self.edit.focused = true;
     }
 
+    /// Whether the store behind the app is the real, unlocked one (ticket 05): a launch's
+    /// prompt keeps it false until its passphrase is accepted, and a file note keeps it
+    /// false — the placeholder store holds the surface until one of the store's surfaces
+    /// asks for the passphrase. The one condition the Palette and the All Notes list check
+    /// before they touch the store, so nothing else opens it silently while a file note is
+    /// showing.
+    fn store_open(&self) -> bool {
+        self.store.path().is_some()
+    }
+
     /// Opens the Palette over the note: fresh query, focus in it, nothing listed until the
     /// query asks for something — a command's name included, when that is what it spells
-    /// (ticket 14).
+    /// (ticket 14). From a file note over a sealed store (ticket 05, ADR-0007) it is the
+    /// store's surface asking: the unlock prompt appears in place, Enter continues into the
+    /// Palette the user asked for, and Esc cancels back to the file untouched.
     fn open_palette(&mut self) {
+        if !self.store_open() {
+            self.edit.focused = false;
+            let choosing = !Store::sealed(&self.store_path);
+            self.lock =
+                Some(Lock { field: lock_field(), choosing, refused: false, then: Some(PendingSurface::Palette) });
+            return;
+        }
         let mut query = TextEdit::new("");
         query.focused = true;
         self.edit.focused = false;
@@ -764,9 +829,12 @@ impl State {
 
     /// Reruns the Palette's search over the store: title, body and tags, recency favored —
     /// and the Backup command's row when the query fuzzy-matches its name (ticket 14).
+    /// A file note never sees the row (ticket 05): Backup is a store verb, and the app must
+    /// not act on a store it does not own the buffer of.
     fn refresh_palette(&mut self) {
         let Some(p) = self.palette.as_mut() else { return };
-        p.backup = fuzzy_matches_command(&p.query.text, BACKUP_COMMAND);
+        p.backup = matches!(self.buffer, Buffer::Store { .. })
+            && fuzzy_matches_command(&p.query.text, BACKUP_COMMAND);
         let hits = self.store.search(&p.query.text, PALETTE_LIMIT, unix_now());
         p.hits = hits.expect("the palette search runs");
         p.selected = 0;
@@ -843,8 +911,18 @@ impl State {
     }
 
     /// Opens the All Notes list (GLOSSARY) over the note: fresh filter, focus in it, every
-    /// note recent first — the note behind it is inert until Esc returns to it.
+    /// note recent first — the note behind it is inert until Esc returns to it. From a file
+    /// note over a sealed store (ticket 05, ADR-0007) it is the store's surface asking: the
+    /// unlock prompt appears in place, Enter continues into the list the user asked for,
+    /// and Esc cancels back to the file untouched.
     fn open_all_notes(&mut self) {
+        if !self.store_open() {
+            self.edit.focused = false;
+            let choosing = !Store::sealed(&self.store_path);
+            self.lock =
+                Some(Lock { field: lock_field(), choosing, refused: false, then: Some(PendingSurface::AllNotes) });
+            return;
+        }
         let mut query = TextEdit::new("");
         query.focused = true;
         self.edit.focused = false;
@@ -1017,13 +1095,14 @@ fn mode_from_env() -> Mode {
     Mode::File(PathBuf::from(first))
 }
 
-/// Every launch's state: the store's passphrase prompt when the store is sealed at rest
-/// (ticket 15, ADR-0004) — choosing a passphrase where none is sealed yet, unlocking where
-/// one is — with the file a path argument asked for waiting behind it. The headless
-/// tooling runs skip the prompt: a throwaway store under a throwaway passphrase, so the
-/// goldens and the scripted runs stay exactly what they were. Either way the launch
-/// adopts the app config: the theme it remembers is the one the surfaces open with
-/// (ticket 11).
+/// Every launch's state: a store launch opens on the store's passphrase prompt when the
+/// store is sealed at rest (ticket 15, ADR-0004) — choosing a passphrase where none is
+/// sealed yet, unlocking where one is — and the leaf that follows is blank. A file launch
+/// opens its file at the caret with no prompt at all (ticket 05, ADR-0007): the store
+/// stays sealed until one of its surfaces asks for it. The headless tooling runs skip the
+/// prompt: a throwaway store under a throwaway passphrase, so the goldens and the scripted
+/// runs stay exactly what they were. Either way the launch adopts the app config: the theme
+/// it remembers is the one the surfaces open with (ticket 11).
 fn init() -> State {
     let config = config_path();
     if rune::tooling::is_headless() {
@@ -1551,9 +1630,18 @@ fn passphrase_surface(l: &Lock, kit: &Kit) -> El {
         .secure()
         .caret(kit.c.text_base, kit.selection())
         .on_edit(|s: &mut State| &mut s.lock.as_mut().expect("the prompt is on screen").field)
-        .on_input_key(|_: &mut State, ev: &KeyEvent, _: &mut Tx| {
-            // Esc closes nothing here — there is nothing behind the prompt — and the field
-            // keeps its focus through it, the passphrase a keypress away.
+        .on_input_key(|s: &mut State, ev: &KeyEvent, _: &mut Tx| {
+            // Esc cancels a prompt a file note's store surface asked for (ticket 05): the
+            // file keeps its place — buffer intact, its bytes on disk untouched — and the
+            // caret returns to it. The launch's own prompt has nothing behind it to go
+            // back to, so the key keeps its focus there, the passphrase a keypress away.
+            if ev.key == Key::Escape
+                && s.lock.as_ref().is_some_and(|l| l.then.is_some())
+            {
+                s.lock = None;
+                s.edit.focused = true;
+                return true;
+            }
             ev.key == Key::Escape
         })
         .on_submit(|s: &mut State, _| s.submit_passphrase());
@@ -2205,6 +2293,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.open_all_notes();
             true
         }
+        Key::Command('n') => {
+            s.new_note();
+            true
+        }
         Key::Command('t') => {
             s.open_theme_picker();
             true
@@ -2424,12 +2516,12 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     // the refusal under the field once a passphrase was wrong. Pinned by hand — a scene's
     // state is the unlocked one, so the prompt is put on it.
     ("unlock", |s| {
-        s.lock = Some(Lock { field: lock_field(), choosing: false, refused: false });
+        s.lock = Some(Lock { field: lock_field(), choosing: false, refused: false, then: None });
     }),
     ("unlock-refused", |s| {
         let mut field = lock_field();
         field.replace_text("wax and lan");
-        s.lock = Some(Lock { field, choosing: false, refused: true });
+        s.lock = Some(Lock { field, choosing: false, refused: true, then: None });
     }),
 ];
 
@@ -2875,15 +2967,15 @@ mod tests {
         assert_eq!(note_text(&rt), "# wax tablets", "the note carries on where it was");
     }
 
-    /// File mode's Backup (ticket 14): the store snapshots beside its own file, the `.md`
-    /// file is untouched by it, and the file buffer's content never enters the store.
+    /// The Backup row never appears for a file note (ticket 05): Backup is a store verb,
+    /// and the Palette over a file note never offers it — the store's own command rows
+    /// (ticket 07) decide what a file note may ask of the store. Nothing is written, the
+    /// file least of all.
     #[test]
-    fn file_modes_backup_snapshots_the_store_and_leaves_the_file_alone() {
+    fn the_backup_row_never_appears_for_a_file_note() {
         let dir = TempDir::new().unwrap();
         let file = dir.path().join("note.md");
         std::fs::write(&file, "# wax tablets\n\nwipe, write, wipe.\n").unwrap();
-        // A database note seeded straight into the store: the snapshot proves the file's own
-        // content never entered it.
         let seed = Store::open(dir.path().join("notes.db"), PASSPHRASE).unwrap();
         seed.save_note("# harbor lights\n", 1_700_000_000.0).unwrap();
         drop(seed);
@@ -2892,25 +2984,17 @@ mod tests {
         let mut rt = rt_with(state, typography::WINDOW);
         cmd(&mut rt, 'p');
         type_keys(&mut rt, "backup");
-        press(&mut rt, Key::Enter);
-
-        let entries: Vec<_> = std::fs::read_dir(dir.path().join("backups"))
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-        let copy = Store::open(entries[0].path(), PASSPHRASE).unwrap();
-        assert_eq!(
-            copy.note_count().unwrap(),
-            1,
-            "the snapshot is the store's alone — the file buffer never entered it"
+        assert!(
+            !rt.elements().into_iter().any(|e| e.label.as_deref() == Some("Backup")),
+            "no command row is offered over a file note"
         );
-        assert_eq!(copy.list_notes().unwrap()[0].title, "harbor lights");
+        assert!(shows(&rt, "text", "no matches"), "the query is just a note search");
+        assert!(!dir.path().join("backups").exists(), "nothing was written");
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "# wax tablets\n\nwipe, write, wipe.\n",
-            "the file is untouched by the store's backup"
+            "the file is untouched"
         );
-        assert_eq!(note_text(&rt), "# wax tablets", "the file buffer carries on where it was");
     }
 
     /// The status line shows the title and save dot at its left, the word count and the `?`
@@ -5175,30 +5259,27 @@ mod tests {
         );
     }
 
-    /// A path argument waits for the store's unlock (ticket 15): the launch prompts over it —
-    /// no file is read before the store is open — and the unlock opens the file as the buffer,
-    /// exactly the File mode (GLOSSARY) a direct open gives: saves go to the file, and the
-    /// store's note rows are never written.
+    /// A file launch opens the file at the caret with no passphrase prompt at all (ticket 05,
+    /// ADR-0007): the store stays sealed — its file byte for byte what it was, its note rows
+    /// never written — while the buffer saves straight back to the file, exactly the File
+    /// mode (GLOSSARY) a direct open gives.
     #[test]
-    fn a_path_argument_waits_for_the_unlock_and_opens_as_the_file_buffer() {
+    fn a_file_launch_opens_the_file_with_no_prompt_and_the_store_stays_sealed() {
         let dir = TempDir::new().unwrap();
         let db = dir.path().join("notes.db");
         let file = dir.path().join("note.md");
         std::fs::write(&file, "# wax tablets\n\nwipe, write, wipe.\n").unwrap();
-        // A sealed store to unlock first, with a note the file never touches.
+        // A sealed store the file never touches, with a note of its own in it.
         let seed = Store::open(&db, PASSPHRASE).unwrap();
         seed.save_note("# harbor lights\n", 1_700_000_000.0).unwrap();
         drop(seed);
+        let db_before = std::fs::read(&db).unwrap();
 
         let mut rt = rt_with(State::launch(&db, Some(file.clone())), typography::WINDOW);
-        assert!(rt.find("passphrase-field").is_some(), "the launch prompts before the file opens");
-        assert!(rt.find("note-edit").is_none(), "no buffer exists yet");
+        assert!(rt.find("passphrase-field").is_none(), "a file launch never prompts");
+        assert_eq!(note_text(&rt), "# wax tablets", "the file opens at the caret, its first block the focused one");
 
-        type_keys(&mut rt, PASSPHRASE);
-        press(&mut rt, Key::Enter);
-        assert!(rt.find("passphrase-field").is_none(), "the unlock is done");
-        assert_eq!(note_text(&rt), "# wax tablets", "the unlock opened the file as the buffer");
-
+        // An edit saves to the file, and the store's rows and bytes are never touched.
         press(&mut rt, Key::End);
         type_keys(&mut rt, " tonight");
         cmd(&mut rt, 's');
@@ -5213,8 +5294,132 @@ mod tests {
             1,
             "the file buffer never wrote the store's note rows — the seeded note is its one row"
         );
+        assert_eq!(std::fs::read(&db).unwrap(), db_before, "the sealed store's file is byte for byte what it was");
     }
 
+    /// A store launch lands on a blank leaf, never the note typed last (ticket 05): the
+    /// unlock opens Focus mode with one empty block and the cursor in it, the session
+    /// before it still in the store — only not reloaded.
+    #[test]
+    fn a_store_launch_lands_on_a_blank_leaf_never_the_note_typed_last() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("notes.db");
+        // One session: unlock, type a note, let it save.
+        {
+            let mut rt = rt_with(State::launch(&db, None), typography::WINDOW);
+            type_keys(&mut rt, PASSPHRASE);
+            press(&mut rt, Key::Enter);
+            type_keys(&mut rt, "# wax tablets");
+            rt.frame(AUTOSAVE_DEBOUNCE + 0.1);
+        }
+
+        // The next launch over the same store: prompt, unlock, and a blank leaf.
+        let mut rt = rt_with(State::launch(&db, None), typography::WINDOW);
+        type_keys(&mut rt, PASSPHRASE);
+        press(&mut rt, Key::Enter);
+        assert!(rt.find("passphrase-field").is_none(), "the unlock is done");
+        assert!(rt.find("focus-mode").is_some(), "Focus mode is the surface");
+        assert_eq!(note_text(&rt), "", "the leaf after the unlock is blank — never the note typed last");
+
+        // The typed note is where it was saved, only not reloaded.
+        let store = Store::open(&db, PASSPHRASE).unwrap();
+        assert_eq!(store.note_count().unwrap(), 1, "the session before is still in the store");
+    }
+
+    /// `Ctrl+N` from a typed note saves it first and presents a blank leaf (ticket 05): the
+    /// keystrokes the store did not have yet are written wherever the note lives, and the
+    /// new leaf is its own note — the saved one untouched behind it.
+    #[test]
+    fn ctrl_n_saves_the_typed_note_and_presents_a_blank_leaf() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("notes.db");
+        let mut rt = rt_with(State::launch(&db, None), typography::WINDOW);
+        type_keys(&mut rt, PASSPHRASE);
+        press(&mut rt, Key::Enter);
+
+        type_keys(&mut rt, "first thought");
+        rt.frame(0.1); // inside the debounce: the store does not have it yet
+        cmd(&mut rt, 'n');
+        assert_eq!(note_text(&rt), "", "Ctrl+N presents a blank leaf");
+        // Every read of the store is its own open, as the autosave tests' `saved()` is: the
+        // session's own connection is the one writing.
+        let saved = || Store::open(&db, PASSPHRASE).unwrap();
+        let first = saved().search("first", 10, unix_now()).expect("search runs");
+        assert_eq!(first.len(), 1, "the chord saved the typed note first");
+        assert_eq!(saved().note_source(first[0].id).unwrap(), "first thought");
+
+        // The blank leaf is a new note, not the saved one reopened.
+        type_keys(&mut rt, "second thought");
+        cmd(&mut rt, 's');
+        assert_eq!(saved().note_count().unwrap(), 2, "the new leaf is its own note");
+        assert_eq!(
+            saved().note_source(first[0].id).unwrap(),
+            "first thought",
+            "the note saved on the way out is untouched behind it"
+        );
+    }
+
+    /// A store surface invoked from a file note asks for the passphrase at that moment
+    /// (ticket 05, ADR-0007): the Palette and the All Notes list put the unlock prompt in
+    /// place — Esc cancels back to the file untouched, buffer intact and its bytes on disk
+    /// identical — and the right passphrase continues into the surface the user asked for,
+    /// where the store's notes are findable and the Backup row never appears.
+    #[test]
+    fn a_store_surface_from_a_file_note_prompts_unlocks_or_cancels_back_to_the_file() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("notes.db");
+        let file = dir.path().join("note.md");
+        std::fs::write(&file, "# wax tablets\n\nwipe, write, wipe.\n").unwrap();
+        let seed = Store::open(&db, PASSPHRASE).unwrap();
+        seed.save_note("# harbor lights\n", 1_700_000_000.0).unwrap();
+        drop(seed);
+        let file_before = std::fs::read(&file).unwrap();
+
+        let mut rt = rt_with(State::launch(&db, Some(file.clone())), typography::WINDOW);
+
+        // The Palette is the store's surface asking: the prompt appears in place, the
+        // Palette itself is not on screen yet, and Esc cancels back to the file.
+        cmd(&mut rt, 'p');
+        assert!(rt.find("passphrase-field").is_some(), "the Palette asks for the passphrase the moment it is invoked");
+        assert!(rt.find("palette").is_none(), "the Palette itself is not on screen yet");
+        press(&mut rt, Key::Escape);
+        assert!(rt.find("passphrase-field").is_none(), "Esc cancels the prompt");
+        assert_eq!(note_text(&rt), "# wax tablets", "the file note is exactly where it was");
+        assert_eq!(std::fs::read(&file).unwrap(), file_before, "and the file on disk is byte for byte what it was");
+
+        // The All Notes list asks the same way, and cancels the same way.
+        cmd(&mut rt, 'o');
+        assert!(rt.find("passphrase-field").is_some(), "the All Notes list asks too");
+        assert!(rt.find("all-notes").is_none(), "the list itself is not on screen yet");
+        press(&mut rt, Key::Escape);
+        assert_eq!(note_text(&rt), "# wax tablets", "the cancel returns to the file again");
+
+        // The right passphrase continues into the surface that asked: the store's notes are
+        // findable in the Palette, and the Backup row never appears for a file note.
+        cmd(&mut rt, 'p');
+        type_keys(&mut rt, PASSPHRASE);
+        press(&mut rt, Key::Enter);
+        assert!(rt.find("palette").is_some(), "the passphrase opens the Palette, the surface that asked for it");
+        type_keys(&mut rt, "harbor");
+        assert_eq!(
+            element(&rt, "palette-row-0").label.as_deref(),
+            Some("harbor lights"),
+            "the store's notes are findable through it"
+        );
+        press(&mut rt, Key::Escape); // the Palette closes; the store is open now
+        cmd(&mut rt, 'p');
+        type_keys(&mut rt, "backup");
+        assert!(
+            !rt.elements().into_iter().any(|e| e.label.as_deref() == Some("Backup")),
+            "the Backup row never appears for a file note"
+        );
+        press(&mut rt, Key::Escape);
+
+        // Nothing along the way wrote the file or the store's rows.
+        assert_eq!(std::fs::read(&file).unwrap(), file_before, "the file on disk is still byte for byte what it was");
+        let store = Store::open(&db, PASSPHRASE).unwrap();
+        assert_eq!(store.note_count().unwrap(), 1, "the store's note rows were never written");
+    }
     /// The Backup command over a sealed store (ticket 15): the snapshot is sealed like the
     /// live database — no readable byte of the note in it — and the passphrase alone opens
     /// it back as a store in its own right.
