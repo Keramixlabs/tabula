@@ -1,47 +1,45 @@
 //! tabula's type system: the families, faces and sizes every surface reads, chosen rather
-//! than defaulted (ticket 09, spec user story 33: "deliberate typography — a quality sans for
-//! prose, a quality mono for code, generous spacing"). Like [`crate::theme`], this is data
-//! the view reads, never code it re-derives: the prose sans is **Inter** and the code mono is
-//! **IBM Plex Mono**, and the four faces ship inside the binary (`AppSpec::fonts`), so the
+//! than defaulted (ADR-0005). Like [`crate::theme`], this is data the view reads, never code
+//! it re-derives: prose is **Source Serif 4** and every label, key cap and code span is
+//! **JetBrains Mono**, and the five faces ship inside the binary (`AppSpec::fonts`), so the
 //! app renders identically on any machine — no host fontconfig, no fallback face — and the
-//! goldens are deterministic. The faces are the same files Rune itself ships at the pinned
-//! revision (its `crates/rune/assets`, OFL licenses beside them), so the prose look of the
-//! framework's own text carries over byte for byte.
+//! goldens are deterministic.
 //!
-//! The sizes: prose is 15 pt on a 24-pt line everywhere — the raw-source editor and the
-//! rendered blocks share one rhythm, so the block holding the cursor never reads larger or
-//! smaller than the blocks around it. Headings step a deliberate ladder (24, 19, 16.5, then
-//! 14.5 for level 4 and deeper, which renders muted), code is 13.5 pt on 21 in the mono —
-//! inline code at 0.9 × the body lands on the same 13.5 — and the status line keeps its one
-//! quiet 12-pt size. The note column holds a 640-pt measure centred in the window, its
-//! sides padded generously; a window narrower than the measure shrinks it edge to edge.
+//! The sizes come from the design's scale: prose 15.5 on 26.5, headings 30, 21, 17 and then
+//! 15.5 for level four and deeper (rendered muted), code 13.5 on 21, and a status line of
+//! mono 11.5 — the one quiet size, because chrome and prose are different materials. Note
+//! headings are the same serif set *italic*: hierarchy comes from the page's rhythm, not from
+//! boldness. The note column holds a 640-pt measure centred in the window, its sides padded
+//! generously; a window narrower than the measure shrinks it edge to edge.
 
 use rune::TextStyle;
 #[cfg(test)]
 use rune::text::TextSystem;
 use rune_kit::{Kit, MarkdownStyle};
 
-/// The prose family: Inter, the quality sans the app ships.
-pub const SANS: &str = "Inter";
+/// The prose family: Source Serif 4, the book face the app ships.
+pub const PROSE: &str = "Source Serif 4";
 
-/// The code family: IBM Plex Mono, the quality mono the app ships. Every monospaced
-/// surface reads it through the mono slot — rendered code blocks and inline code, and the
-/// raw source of a fenced construct under the cursor.
-pub const MONO: &str = "IBM Plex Mono";
+/// The code family: JetBrains Mono, the mono the app ships for every label as well as for
+/// code — rendered code blocks, inline code, the status line, the key caps, the overlay
+/// heads, and the raw source of a fenced construct under the cursor.
+pub const MONO: &str = "JetBrains Mono";
 
-/// The faces behind [`FAMILIES`], embedded from `assets/fonts/` — Inter Regular, Medium and
-/// SemiBold for the prose weights (400, 500, 600), IBM Plex Mono Regular for code. Registering
-/// the app's own fonts replaces Rune's bundled Inter with these, the same files byte for byte.
+/// The faces behind [`FAMILIES`], embedded from `assets/fonts/` — Source Serif 4 Regular,
+/// Italic and SemiBold (the third for `strong` in a note), JetBrains Mono Regular and Medium
+/// (the second for the emphasis the status line and key caps carry). OFL licences sit beside
+/// them.
 pub const FONT_FILES: &[&[u8]] = &[
-    include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-    include_bytes!("../assets/fonts/Inter-Medium.ttf"),
-    include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
-    include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/SourceSerif4-Regular.ttf"),
+    include_bytes!("../assets/fonts/SourceSerif4-Italic.ttf"),
+    include_bytes!("../assets/fonts/SourceSerif4-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"),
 ];
 
-/// The sans and mono slots every style names (never a family spelled inline): the view's
-/// `Family::Sans` text renders Inter, its `Family::Mono` text IBM Plex Mono.
-pub const FAMILIES: (&str, &str) = (SANS, MONO);
+/// The prose and mono slots every style names (never a family spelled inline): the view's
+/// `Family::Sans` text renders Source Serif 4, its `Family::Mono` text JetBrains Mono.
+pub const FAMILIES: (&str, &str) = (PROSE, MONO);
 
 /// The window a launch opens: wide enough for the 640-pt measure with generous gutters,
 /// short enough for a quick-capture surface a tiling WM will resize anyway.
@@ -74,14 +72,15 @@ pub fn text_system() -> TextSystem {
 }
 
 /// Prose everywhere: the note's editor and rendered blocks, the Palette's query, the All
-/// Notes filter. 15 on 24.
+/// Notes filter. 15.5 on 26.5, the design's 1.72.
 pub fn note_style() -> TextStyle {
-    TextStyle::new(15.0, 400.0).lh(24.0)
+    TextStyle::new(15.5, 400.0).lh(26.5)
 }
 
-/// The status line's one quiet size (GLOSSARY: the single strip of chrome).
+/// Every label in the app: the status line, key caps, overlay heads, ranks and counts. Mono,
+/// 11.5, tracked a touch so a line of caps reads as a strip rather than as prose.
 pub fn status_style() -> TextStyle {
-    TextStyle::new(12.0, 400.0)
+    TextStyle { tracking: 0.5, ..TextStyle::new(11.5, 400.0).mono() }
 }
 
 /// The focused block's raw-source style (ADR-0002): prose constructs edit in the sans, a
@@ -97,14 +96,15 @@ pub fn source_style(fenced: bool) -> TextStyle {
 /// the mono, which inline code's 0.9 × body scale lands on too.
 pub fn markdown_style(kit: &Kit) -> MarkdownStyle {
     let body = note_style();
-    let heading = |size: f32, lh: f32, weight: f32| TextStyle { size, weight, line_height: lh, ..body };
+    let heading =
+        |size: f32, lh: f32, weight: f32| TextStyle { size, weight, line_height: lh, italic: true, ..body };
     let code = TextStyle { size: 13.5, line_height: 21.0, ..kit.ty.mono };
     MarkdownStyle::from_kit(kit)
         .body_font(body)
-        .heading_font(1, heading(24.0, 32.0, 600.0))
-        .heading_font(2, heading(19.0, 28.0, 600.0))
-        .heading_font(3, heading(16.5, 24.0, 600.0))
-        .heading_font(4, heading(14.5, 22.0, 500.0))
+        .heading_font(1, heading(30.0, 36.0, 400.0))
+        .heading_font(2, heading(21.0, 30.0, 400.0))
+        .heading_font(3, heading(17.0, 27.5, 400.0))
+        .heading_font(4, heading(15.5, 26.5, 400.0))
         .code_block_font(code)
 }
 
@@ -112,12 +112,12 @@ pub fn markdown_style(kit: &Kit) -> MarkdownStyle {
 mod tests {
     use super::*;
 
-    /// Prose is the quality sans and code the quality mono, and the four faces those slots
-    /// name ship inside the binary — no host font is ever asked for.
+    /// Prose is the serif and every label the mono, and the five faces those slots name ship
+    /// inside the binary — no host font is ever asked for.
     #[test]
-    fn prose_is_the_sans_code_the_mono_and_the_faces_ship() {
-        assert_eq!(FAMILIES, ("Inter", "IBM Plex Mono"));
-        assert_eq!(FONT_FILES.len(), 4, "three prose weights and the mono face");
+    fn prose_is_the_serif_labels_are_the_mono_and_the_faces_ship() {
+        assert_eq!(FAMILIES, ("Source Serif 4", "JetBrains Mono"));
+        assert_eq!(FONT_FILES.len(), 5, "three serif faces and two mono weights");
     }
 
     /// The app's own text system names the shipped slots, so `Family::Sans` and
@@ -125,21 +125,22 @@ mod tests {
     #[test]
     fn the_text_system_names_the_shipped_families() {
         let text = text_system();
-        assert_eq!(text.families(), ("Inter", "IBM Plex Mono"));
+        assert_eq!(text.families(), ("Source Serif 4", "JetBrains Mono"));
     }
 
-    /// Prose is 15 on 24 and the status line quieter at 12; the raw source shares the prose
+    /// Prose is 15.5 on 26.5 and every label mono at 11.5; the raw source shares the prose
     /// rhythm, a fenced construct's source the mono family at the same size.
     #[test]
     fn the_sizes_are_chosen_and_the_source_matches_the_prose() {
         let prose = note_style();
-        assert_eq!((prose.size, prose.line_height), (15.0, 24.0));
+        assert_eq!((prose.size, prose.line_height), (15.5, 26.5));
         assert_eq!(prose.family, rune::Family::Sans);
-        assert_eq!(status_style().size, 12.0);
-        assert_eq!(source_style(false), prose, "a prose block's source edits in the sans");
+        assert_eq!(status_style().family, rune::Family::Mono, "the status line is a label, so it is mono");
+        assert_eq!(status_style().size, 11.5);
+        assert_eq!(source_style(false), prose, "a prose block's source edits in the serif");
         let fenced = source_style(true);
         assert_eq!(fenced.family, rune::Family::Mono, "a fence's source edits in the mono");
-        assert_eq!((fenced.size, fenced.line_height), (15.0, 24.0), "at the prose size, only the family changes");
+        assert_eq!((fenced.size, fenced.line_height), (15.5, 26.5), "at the prose size, only the family changes");
     }
 
     /// The window opens at its chosen default, resizes no smaller than its chosen minimum,

@@ -111,7 +111,7 @@ use typography::{note_style, status_style};
 /// Focus mode's one strip of permanent chrome: the status line (GLOSSARY). The note's title
 /// and the save-state dot sit at its left end, the word count and the `?` hint at its right,
 /// and nothing else ever (spec, "Status line").
-const STATUS_LINE_HEIGHT: f32 = 28.0;
+const STATUS_LINE_HEIGHT: f32 = 26.0;
 
 /// The fixed keymap (spec, "Keymap"): small, never remappable, and listed verbatim by the `?`
 /// overlay. Every chord here is one the app handles today; later tickets append theirs here.
@@ -1337,7 +1337,7 @@ fn status_line(s: &State, kit: &Kit, source: &str) -> El {
                 .key("keymap-hint")
                 .role("button")
                 .label("Open the keymap overlay")
-                .radius(4.0)
+                .radius(3.0)
                 .border(1.0, kit.c.border_muted)
                 .px(5.0)
                 .center_y()
@@ -1350,8 +1350,8 @@ fn status_line(s: &State, kit: &Kit, source: &str) -> El {
         .role("status")
         .w_full()
         .h(STATUS_LINE_HEIGHT)
-        // The one strip of chrome lifts one layer off the note's background.
-        .fill(kit.c.layer_01)
+        // The one strip of chrome sits on the design's surface: a step below the page.
+        .fill(kit.c.bg_deep)
         .px(12.0)
         .justify_between()
         .center_y()
@@ -1380,7 +1380,7 @@ fn outline_pane(s: &State, kit: &Kit) -> El {
             // The level's indentation: one chosen step deeper than the level above.
             .px(12.0 + OUTLINE_INDENT * (h.level - 1) as f32)
             .py(4.0)
-            .radius(4.0)
+            .radius(0.0)
             .fill(if here { kit.c.hover } else { Color::TRANSPARENT })
             // Clicking a heading puts the cursor in its block, at its source's first byte.
             .on_press_tx(move |s: &mut State, _| s.focus_block(block, 0))
@@ -1458,7 +1458,7 @@ fn keymap_overlay(kit: &Kit) -> El {
             .label("Keymap")
             .pin(Some(40.0), Some(36.0), Some(40.0), None)
             .fill(kit.c.layer_02)
-            .radius(8.0)
+            .radius(0.0)
             .border(1.0, kit.c.border_base)
             .modal(true, |s: &mut State| s.close_overlay())
             .py(10.0)
@@ -1502,7 +1502,7 @@ fn passphrase_surface(l: &Lock, kit: &Kit) -> El {
         .py(18.0)
         .gap(10.0)
         .fill(kit.c.layer_01)
-        .radius(8.0)
+        .radius(0.0)
         .border(1.0, kit.c.border_muted)
         .child(
             text(title)
@@ -1585,7 +1585,7 @@ fn palette_overlay(p: &Palette, kit: &Kit) -> El {
             .py(6.0)
             .gap(10.0)
             .center_y()
-            .radius(6.0)
+            .radius(0.0)
             // The chosen row's fill is the theme's hover state — the palette's one
             // selection colour, never a colour of its own.
             .fill(if p.selected == 0 { kit.c.hover } else { Color::TRANSPARENT })
@@ -1614,7 +1614,7 @@ fn palette_overlay(p: &Palette, kit: &Kit) -> El {
             .w_full()
             .px(12.0)
             .py(6.0)
-            .radius(6.0)
+            .radius(0.0)
             // The chosen hit's fill is the theme's hover state — the palette's one
             // selection colour, never a colour of its own.
             .fill(if p.selected == row { kit.c.hover } else { Color::TRANSPARENT })
@@ -1654,7 +1654,7 @@ fn palette_overlay(p: &Palette, kit: &Kit) -> El {
             .label("Palette")
             .pin(Some(40.0), Some(36.0), Some(40.0), None)
             .fill(kit.c.layer_02)
-            .radius(8.0)
+            .radius(0.0)
             .border(1.0, kit.c.border_base)
             .modal(true, |s: &mut State| s.close_palette())
             .py(10.0)
@@ -1665,14 +1665,15 @@ fn palette_overlay(p: &Palette, kit: &Kit) -> El {
 }
 
 /// The theme picker (ticket 11): the gallery's six dark themes as a pinned modal — each row a
-/// theme's name with its three seed colours as swatches, the active theme's row chosen the
+/// theme's name with three of its role colours as swatches, the active theme's row chosen the
 /// moment the picker opens. Up and Down move the choice, Enter or a click applies the chosen
 /// theme at once (every surface re-themes the same frame, and the app config remembers the
 /// choice for the next launch), and Esc closes without changing anything. The overlay's own
 /// chrome carries the theme being left, exactly as every surface does.
 fn theme_picker_overlay(p: &ThemePicker, kit: &Kit) -> El {
     let rows = theme::ALL.iter().enumerate().map(|(i, id)| {
-        let seed = id.theme().seed;
+        let roles = id.theme().roles;
+        let swatch = |code: &str| rune::color::hex(code).unwrap_or(Color::TRANSPARENT);
         row()
             .key(format!("theme-row-{i}"))
             .role("option")
@@ -1682,21 +1683,21 @@ fn theme_picker_overlay(p: &ThemePicker, kit: &Kit) -> El {
             .py(6.0)
             .gap(10.0)
             .center_y()
-            .radius(6.0)
+            .radius(0.0)
             // The chosen row's fill is the theme's hover state, as the Palette's chosen hit.
             .fill(if i == p.selected { kit.c.hover } else { Color::TRANSPARENT })
             .on_press_tx(move |s: &mut State, _| s.choose_theme_at(i))
             // The gallery row shows its palette the way the theme data spells it: the
-            // background, the ink and the accent as swatches, the name beside them.
-            .child(el().key(format!("theme-swatch-bg-{i}")).size(12.0, 12.0).radius(6.0).fill(seed.bg))
-            .child(el().key(format!("theme-swatch-fg-{i}")).size(12.0, 12.0).radius(6.0).fill(seed.fg))
+            // page ground, the ink and the accent as swatches, the name beside them.
+            .child(el().key(format!("theme-swatch-bg-{i}")).size(12.0, 12.0).radius(0.0).fill(swatch(roles.bg)))
+            .child(el().key(format!("theme-swatch-fg-{i}")).size(12.0, 12.0).radius(0.0).fill(swatch(roles.text)))
             .child(
                 el()
                     .key(format!("theme-swatch-accent-{i}"))
                     .size(12.0, 12.0)
-                    .radius(6.0)
+                    .radius(0.0)
                     .border(1.0, kit.c.border_muted)
-                    .fill(seed.accent),
+                    .fill(swatch(roles.accent)),
             )
             .child(
                 text(id.name())
@@ -1713,7 +1714,7 @@ fn theme_picker_overlay(p: &ThemePicker, kit: &Kit) -> El {
             .label("Themes")
             .pin(Some(40.0), Some(36.0), Some(40.0), None)
             .fill(kit.c.layer_02)
-            .radius(8.0)
+            .radius(0.0)
             .border(1.0, kit.c.border_base)
             .modal(true, |s: &mut State| s.close_theme_picker())
             .py(10.0)
@@ -1749,7 +1750,7 @@ fn export_picker_overlay(p: &ExportPicker, kit: &Kit) -> El {
             .py(6.0)
             .gap(10.0)
             .center_y()
-            .radius(6.0)
+            .radius(0.0)
             .fill(if i == p.selected { kit.c.hover } else { Color::TRANSPARENT })
             .on_press_tx(move |s: &mut State, tx: &mut Tx| s.choose_export_at(i, tx))
             .child(
@@ -1773,7 +1774,7 @@ fn export_picker_overlay(p: &ExportPicker, kit: &Kit) -> El {
             .label("Export")
             .pin(Some(40.0), Some(36.0), Some(40.0), None)
             .fill(kit.c.layer_02)
-            .radius(8.0)
+            .radius(0.0)
             .border(1.0, kit.c.border_base)
             .modal(true, |s: &mut State| s.close_export_picker())
             .py(10.0)
@@ -1834,7 +1835,7 @@ fn all_notes_surface(n: &AllNotes, kit: &Kit) -> El {
             .px(20.0)
             .py(8.0)
             .gap(2.0)
-            .radius(6.0)
+            .radius(0.0)
             // The chosen row's fill is the theme's hover state, as the Palette's chosen hit.
             .fill(if i == n.selected { kit.c.hover } else { Color::TRANSPARENT })
             .on_press_tx(move |s: &mut State, _| s.open_listed(i));
@@ -2804,7 +2805,7 @@ mod tests {
         assert_eq!(element(&rt, "note").fill, kit.c.bg_base, "and so does the note surface");
 
         // The status line lifts one layer off it, its pieces in the theme's muted ink.
-        assert_eq!(element(&rt, "status-line").fill, kit.c.layer_01, "the status line is the theme's first layer");
+        assert_eq!(element(&rt, "status-line").fill, kit.c.bg_deep, "the status line sits on the theme's surface");
         assert_eq!(element(&rt, "status-title").text_color, Some(kit.c.text_muted), "its title is the theme's muted ink");
         assert_eq!(element(&rt, "status-words").text_color, Some(kit.c.text_muted), "its word count too");
         assert_eq!(element(&rt, "save-dot").fill, kit.c.text_muted, "a clean note's dot is the muted ink");
@@ -4314,7 +4315,7 @@ mod tests {
         settle(&mut rt);
         let kit = ThemeId::CatppuccinMocha.kit();
         assert_eq!(element(&rt, "focus-mode").fill, kit.c.bg_base, "the whole window re-themed");
-        assert_eq!(element(&rt, "status-line").fill, kit.c.layer_01, "the status line follows");
+        assert_eq!(element(&rt, "status-line").fill, kit.c.bg_deep, "the status line follows");
         // The Esc flow left the buffer dirty; flush it, so the dot's two inks are the settled
         // new theme's own.
         cmd(&mut rt, 's');
@@ -4413,7 +4414,7 @@ mod tests {
             // The note surface, the window behind it and the status line.
             assert_eq!(element(&rt, "focus-mode").fill, kit.c.bg_base, "{}: the window carries the theme's background", id.name());
             assert_eq!(element(&rt, "note").fill, kit.c.bg_base, "{}: and the note surface", id.name());
-            assert_eq!(element(&rt, "status-line").fill, kit.c.layer_01, "{}: the status line lifts the theme's layer", id.name());
+            assert_eq!(element(&rt, "status-line").fill, kit.c.bg_deep, "{}: the status line sits on the theme's surface", id.name());
             assert_eq!(element(&rt, "save-dot").fill, kit.c.text_muted, "{}: the clean dot is the theme's muted ink", id.name());
 
             // The rendered markdown: prose in the theme's base ink, the code fence on its layer.
