@@ -259,10 +259,10 @@ struct AllNotes {
     selected: usize,
 }
 
-/// The export picker's two rows (ticket 13): what `Ctrl+E` offers — each row's name and
-/// what it says the export is.
+/// The export picker's two rows (tickets 13 and 04): what `Ctrl+E` offers — each row a name
+/// set in prose with one muted line under it saying what that kind of export is.
 const EXPORT_KINDS: &[(&str, &str)] = &[
-    ("Markdown", "the stored source, byte for byte"),
+    ("markdown", "the stored source, byte for byte"),
     ("PDF", "selectable text, compiled in-app"),
 ];
 
@@ -1184,10 +1184,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         focus = focus.child(palette_overlay(p, &kit));
     }
     if let Some(p) = &s.theme_picker {
-        focus = focus.child(theme_picker_overlay(p, &kit));
+        focus = focus.child(theme_picker_overlay(p, s.theme, &kit));
     }
     if let Some(p) = &s.export_picker {
-        focus = focus.child(export_picker_overlay(p, &kit));
+        focus = focus.child(export_picker_overlay(p, &source, &kit));
     }
     if s.overlay {
         focus = focus.child(keymap_overlay(&kit));
@@ -1427,15 +1427,74 @@ fn outline_pane(s: &State, kit: &Kit) -> El {
         .child(list)
 }
 
+/// The strip every overlay wears across its top (ticket 04): the mono label at its left —
+/// the chord that opened the surface and the surface's name — the dismiss hint at its
+/// right, and a 1px hairline rule under the strip. All five overlays share it, so the head
+/// is one function, not five spellings.
+fn overlay_head(kit: &Kit, key: &str, label: &str, hint: &str) -> El {
+    row()
+        .key(format!("{key}-head"))
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .justify_between()
+        .center_y()
+        // The rule under the strip: the theme's quietest hairline.
+        .border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_weak)
+        .child(
+            text(label)
+                .key(format!("{key}-head-label"))
+                .font(status_style())
+                .color(kit.c.text_muted),
+        )
+        .child(
+            text(hint)
+                .key(format!("{key}-head-hint"))
+                .font(status_style())
+                .color(kit.c.text_muted),
+        )
+}
+
+/// The strip every overlay wears across its bottom (ticket 04): the keys that drive the
+/// surface at its left — or, for the export picker, the default file name — and a count or
+/// legend at its right, both in the quietest ink. The rule above it is the last body row's
+/// own hairline.
+fn overlay_foot(kit: &Kit, key: &str, left: &str, left_key: &str, right: &str, right_key: &str) -> El {
+    row()
+        .key(format!("{key}-foot"))
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .justify_between()
+        .center_y()
+        .child(
+            text(left)
+                .key(left_key)
+                .font(status_style())
+                .color(kit.c.text_faint),
+        )
+        .child(
+            text(right)
+                .key(right_key)
+                .font(status_style())
+                .color(kit.c.text_faint),
+        )
+}
+
 /// The `?` overlay: the fixed keymap (spec, "Keymap"), listed verbatim from [`KEYMAP`] so the
-/// overlay can never drift from what the app does. `?` toggles it, Esc closes it, and while it
-/// is open no other chord acts.
+/// overlay can never drift from what the app does — each row ruled, the strip's head naming
+/// the toggle, its foot counting the chords (ticket 04). `?` toggles it, Esc closes it, and
+/// while it is open no other chord acts.
 fn keymap_overlay(kit: &Kit) -> El {
     let rows = KEYMAP.iter().enumerate().map(|(i, (chord, what))| {
         row()
             .key(format!("keymap-row-{i}"))
+            .w_full()
+            .px(12.0)
+            .py(4.0)
             .gap(12.0)
-            .py(2.0)
+            // Every row carries the hairline rule under it.
+            .border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_weak)
             .child(
                 text(*chord)
                     .key(format!("keymap-chord-{i}"))
@@ -1457,15 +1516,21 @@ fn keymap_overlay(kit: &Kit) -> El {
             .role("dialog")
             .label("Keymap")
             .pin(Some(40.0), Some(36.0), Some(40.0), None)
-            .fill(kit.c.layer_02)
+            // The strip's one ground: the design's surface, fenced by its line (ticket 04).
+            .fill(kit.c.bg_deep)
             .radius(0.0)
             .border(1.0, kit.c.border_base)
             .modal(true, |s: &mut State| s.close_overlay())
-            .py(10.0)
-            .px(14.0)
-            .gap(4.0)
-            .child(text("keymap").font(status_style()).color(kit.c.text_base))
-            .children(rows),
+            .child(overlay_head(kit, "keymap", "? · keymap", "esc closes"))
+            .child(col().key("keymap-rows").role("listbox").label("Keymap").children(rows))
+            .child(overlay_foot(
+                kit,
+                "keymap",
+                "? toggles",
+                "keymap-foot-keys",
+                &format!("{} chords", KEYMAP.len()),
+                "keymap-foot-count",
+            )),
         &kit.elevation.overlay,
     )
 }
@@ -1544,10 +1609,12 @@ fn fuzzy_matches_command(query: &str, name: &str) -> bool {
     !query.is_empty()
 }
 
-/// The Palette (GLOSSARY): a query field on top, its ranked hits under it — the Backup
-/// command's row (ticket 14) pinned above them while the query fuzzy-matches its name —
-/// pinned over the note. It is a modal — Esc dismisses it, the note behind it is inert — and
-/// Enter runs the chosen row: the Backup command, or a hit's note.
+/// The Palette (GLOSSARY): the strip every overlay wears (ticket 04) — a mono head
+/// (`ctrl+p · palette` left, `esc` right) over a hairline, the query in the body, the Backup
+/// command's row (ticket 14) and the ranked hits under it each ruled with the same hairline,
+/// the chosen row sitting on the design's elevated surface, and a foot carrying the keys at
+/// its left and the choice's position at its right. It is a modal — Esc dismisses it, the note
+/// behind it is inert — and Enter runs the chosen row: the Backup command, or a hit's note.
 fn palette_overlay(p: &Palette, kit: &Kit) -> El {
     let query = text_input(&p.query, note_style())
         .key("palette-query")
@@ -1586,9 +1653,11 @@ fn palette_overlay(p: &Palette, kit: &Kit) -> El {
             .gap(10.0)
             .center_y()
             .radius(0.0)
-            // The chosen row's fill is the theme's hover state — the palette's one
-            // selection colour, never a colour of its own.
-            .fill(if p.selected == 0 { kit.c.hover } else { Color::TRANSPARENT })
+            // The chosen row sits on the design's elevated surface — never an accent
+            // (ticket 04).
+            .fill(if p.selected == 0 { kit.c.layer_01 } else { Color::TRANSPARENT })
+            // Every row carries the hairline rule under it (ticket 04).
+            .border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_weak)
             .on_press_tx(move |s: &mut State, _| s.open_hit(0))
             .child(
                 text("Backup")
@@ -1615,9 +1684,11 @@ fn palette_overlay(p: &Palette, kit: &Kit) -> El {
             .px(12.0)
             .py(6.0)
             .radius(0.0)
-            // The chosen hit's fill is the theme's hover state — the palette's one
-            // selection colour, never a colour of its own.
-            .fill(if p.selected == row { kit.c.hover } else { Color::TRANSPARENT })
+            // The chosen hit sits on the design's elevated surface — never an accent
+            // (ticket 04).
+            .fill(if p.selected == row { kit.c.layer_01 } else { Color::TRANSPARENT })
+            // Every row carries the hairline rule under it (ticket 04).
+            .border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_weak)
             .on_press_tx(move |s: &mut State, _| s.open_hit(row))
             .child(
                 text(shown)
@@ -1631,20 +1702,31 @@ fn palette_overlay(p: &Palette, kit: &Kit) -> El {
         col()
             .key("palette-results")
             .role("listbox")
-            .pt(10.0)
-            .px(12.0)
-            .pb(6.0)
-            .child(text(hint).font(note_style()).color(kit.c.text_muted))
+            .child(
+                // The empty body keeps the table's one rule, so the foot never loses the
+                // line above it.
+                row()
+                    .key("palette-empty")
+                    .w_full()
+                    .px(12.0)
+                    .py(6.0)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_weak)
+                    .child(text(hint).font(note_style()).color(kit.c.text_muted)),
+            )
     } else {
         col()
             .key("palette-results")
             .role("listbox")
-            .pt(8.0)
-            .px(6.0)
-            .pb(4.0)
-            .gap(2.0)
             .children(backup_row)
             .children(rows)
+    };
+
+    // The foot's count names where the choice sits among the rows on screen.
+    let rows_total = p.backup as usize + p.hits.len();
+    let count = if rows_total == 0 {
+        "0 of 0".to_owned()
+    } else {
+        format!("{} of {}", p.selected + 1, rows_total)
     };
 
     kit.elevate(
@@ -1653,26 +1735,40 @@ fn palette_overlay(p: &Palette, kit: &Kit) -> El {
             .role("dialog")
             .label("Palette")
             .pin(Some(40.0), Some(36.0), Some(40.0), None)
-            .fill(kit.c.layer_02)
+            // The strip's one ground: the design's surface, fenced by its line (ticket 04).
+            .fill(kit.c.bg_deep)
             .radius(0.0)
             .border(1.0, kit.c.border_base)
             .modal(true, |s: &mut State| s.close_palette())
-            .py(10.0)
-            .child(col().px(12.0).child(query))
-            .child(results),
+            .child(overlay_head(kit, "palette", "ctrl+p · palette", "esc"))
+            .child(col().px(12.0).pt(8.0).pb(6.0).child(query))
+            .child(results)
+            .child(overlay_foot(
+                kit,
+                "palette",
+                "↑↓ move · ↵ open",
+                "palette-foot-keys",
+                &count,
+                "palette-foot-count",
+            )),
         &kit.elevation.overlay,
     )
 }
 
-/// The theme picker (ticket 11): the gallery's six dark themes as a pinned modal — each row a
-/// theme's name with three of its role colours as swatches, the active theme's row chosen the
-/// moment the picker opens. Up and Down move the choice, Enter or a click applies the chosen
-/// theme at once (every surface re-themes the same frame, and the app config remembers the
-/// choice for the next launch), and Esc closes without changing anything. The overlay's own
-/// chrome carries the theme being left, exactly as every surface does.
-fn theme_picker_overlay(p: &ThemePicker, kit: &Kit) -> El {
+/// The theme picker (ticket 11): the gallery's six dark themes wearing the strip every
+/// overlay wears (ticket 04) — a mono head (`ctrl+t · theme`), each row ruled and carrying
+/// the theme's name with its three role swatches as square chips at the right, the active
+/// theme's row marked with the mono word `CURRENT` in the accent ink, the chosen row on the
+/// design's elevated surface, and a foot whose legend names the chips. Up and Down move the
+/// choice, Enter or a click applies the chosen theme at once (every surface re-themes the
+/// same frame, and the app config remembers the choice for the next launch), and Esc closes
+/// without changing anything. The overlay's own chrome carries the theme being left, exactly
+/// as every surface does.
+fn theme_picker_overlay(p: &ThemePicker, active: ThemeId, kit: &Kit) -> El {
     let rows = theme::ALL.iter().enumerate().map(|(i, id)| {
-        let roles = id.theme().roles;
+        let roles = id.roles();
+        // The gallery row shows its palette the way the theme data spells it (ADR-0008): the
+        // page ground, the ink and the accent as square 12-point chips, the name beside them.
         let swatch = |code: &str| rune::color::hex(code).unwrap_or(Color::TRANSPARENT);
         row()
             .key(format!("theme-row-{i}"))
@@ -1681,29 +1777,45 @@ fn theme_picker_overlay(p: &ThemePicker, kit: &Kit) -> El {
             .w_full()
             .px(12.0)
             .py(6.0)
-            .gap(10.0)
+            .justify_between()
             .center_y()
             .radius(0.0)
-            // The chosen row's fill is the theme's hover state, as the Palette's chosen hit.
-            .fill(if i == p.selected { kit.c.hover } else { Color::TRANSPARENT })
+            // The chosen row sits on the design's elevated surface — never an accent
+            // (ticket 04).
+            .fill(if i == p.selected { kit.c.layer_01 } else { Color::TRANSPARENT })
+            // Every row carries the hairline rule under it (ticket 04).
+            .border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_weak)
             .on_press_tx(move |s: &mut State, _| s.choose_theme_at(i))
-            // The gallery row shows its palette the way the theme data spells it: the
-            // page ground, the ink and the accent as swatches, the name beside them.
-            .child(el().key(format!("theme-swatch-bg-{i}")).size(12.0, 12.0).radius(0.0).fill(swatch(roles.bg)))
-            .child(el().key(format!("theme-swatch-fg-{i}")).size(12.0, 12.0).radius(0.0).fill(swatch(roles.text)))
-            .child(
-                el()
-                    .key(format!("theme-swatch-accent-{i}"))
-                    .size(12.0, 12.0)
-                    .radius(0.0)
-                    .border(1.0, kit.c.border_muted)
-                    .fill(swatch(roles.accent)),
-            )
             .child(
                 text(id.name())
                     .key(format!("theme-name-{i}"))
                     .font(status_style())
                     .color(if i == p.selected { kit.c.text_base } else { kit.c.text_muted }),
+            )
+            .child(
+                row()
+                    .key(format!("theme-swatches-{i}"))
+                    .gap(4.0)
+                    .center_y()
+                    .child(el().key(format!("theme-swatch-bg-{i}")).size(12.0, 12.0).radius(0.0).fill(swatch(roles.bg)))
+                    .child(el().key(format!("theme-swatch-fg-{i}")).size(12.0, 12.0).radius(0.0).fill(swatch(roles.text)))
+                    .child(
+                        el()
+                            .key(format!("theme-swatch-accent-{i}"))
+                            .size(12.0, 12.0)
+                            .radius(0.0)
+                            .border(1.0, kit.c.border_muted)
+                            .fill(swatch(roles.accent)),
+                    )
+                    // The active theme's row carries the mono CURRENT mark at its right —
+                    // accent as ink, never a filled surface (ticket 04).
+                    .children((i == active.position()).then(|| {
+                        text("CURRENT")
+                            .key(format!("theme-current-{i}"))
+                            .font(status_style())
+                            .color(kit.c.text_accent)
+                            .ml(10.0)
+                    })),
             )
     });
 
@@ -1713,59 +1825,74 @@ fn theme_picker_overlay(p: &ThemePicker, kit: &Kit) -> El {
             .role("dialog")
             .label("Themes")
             .pin(Some(40.0), Some(36.0), Some(40.0), None)
-            .fill(kit.c.layer_02)
+            // The strip's one ground: the design's surface, fenced by its line (ticket 04).
+            .fill(kit.c.bg_deep)
             .radius(0.0)
             .border(1.0, kit.c.border_base)
             .modal(true, |s: &mut State| s.close_theme_picker())
-            .py(10.0)
-            .child(col().px(12.0).child(text("themes").font(status_style()).color(kit.c.text_base)))
+            .child(overlay_head(kit, "theme", "ctrl+t · theme", "esc"))
             .child(
                 col()
                     .key("theme-rows")
                     .role("listbox")
                     .label("Themes")
-                    .pt(8.0)
-                    .px(6.0)
-                    .pb(4.0)
-                    .gap(2.0)
                     .children(rows),
-            ),
+            )
+            .child(overlay_foot(
+                kit,
+                "theme",
+                "↑↓ move · ↵ apply",
+                "theme-foot-keys",
+                "ground · ink · accent",
+                "theme-foot-legend",
+            )),
         &kit.elevation.overlay,
     )
 }
 
-/// The export picker (tickets 12 and 13): `Ctrl+E`'s two rows — markdown, the stored source
-/// byte for byte; PDF, the note compiled through embedded Typst — pinned over the note.
-/// Up and Down move the chosen kind, Enter or a click opens that kind's save dialog, and
-/// Esc closes with nothing written. The chosen row's fill is the theme's hover state, as
-/// every picker's is.
-fn export_picker_overlay(p: &ExportPicker, kit: &Kit) -> El {
+/// The export picker (tickets 12, 13 and 04): `Ctrl+E`'s two rows wearing the strip every
+/// overlay wears — a mono head (`ctrl+e · export`), each row ruled with its name in prose and
+/// one muted line under it saying what that kind is, the chosen row on the design's elevated
+/// surface, and a foot naming the chosen kind's default file at its left and the note's size
+/// and the write key at its right. Up and Down move the chosen kind, Enter or a click opens
+/// that kind's save dialog, and Esc closes with nothing written.
+fn export_picker_overlay(p: &ExportPicker, source: &str, kit: &Kit) -> El {
     let rows = EXPORT_KINDS.iter().enumerate().map(|(i, (name, what))| {
-        row()
+        col()
             .key(format!("export-row-{i}"))
             .role("option")
             .label(*name)
             .w_full()
             .px(12.0)
             .py(6.0)
-            .gap(10.0)
-            .center_y()
+            .gap(2.0)
             .radius(0.0)
-            .fill(if i == p.selected { kit.c.hover } else { Color::TRANSPARENT })
+            // The chosen row sits on the design's elevated surface — never an accent
+            // (ticket 04).
+            .fill(if i == p.selected { kit.c.layer_01 } else { Color::TRANSPARENT })
+            // Every row carries the hairline rule under it (ticket 04).
+            .border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_weak)
             .on_press_tx(move |s: &mut State, tx: &mut Tx| s.choose_export_at(i, tx))
             .child(
                 text(*name)
                     .key(format!("export-name-{i}"))
-                    .font(status_style())
+                    .font(note_style())
                     .color(if i == p.selected { kit.c.text_base } else { kit.c.text_muted }),
             )
             .child(
                 text(*what)
                     .key(format!("export-what-{i}"))
-                    .font(status_style())
+                    .font(note_style())
                     .color(kit.c.text_muted),
             )
     });
+
+    // The foot names the chosen kind's default file — the same slugified title the save
+    // dialog will offer — and says how much note is on its way to the write.
+    let file = if p.selected == 0 { export::file_name(source) } else { export::pdf_file_name(source) };
+    let words = source.split_whitespace().count();
+    let kb = (source.len() + 1023) / 1024;
+    let count = format!("{words} words · {kb} KB · ↵ write");
 
     kit.elevate(
         col()
@@ -1773,32 +1900,38 @@ fn export_picker_overlay(p: &ExportPicker, kit: &Kit) -> El {
             .role("dialog")
             .label("Export")
             .pin(Some(40.0), Some(36.0), Some(40.0), None)
-            .fill(kit.c.layer_02)
+            // The strip's one ground: the design's surface, fenced by its line (ticket 04).
+            .fill(kit.c.bg_deep)
             .radius(0.0)
             .border(1.0, kit.c.border_base)
             .modal(true, |s: &mut State| s.close_export_picker())
-            .py(10.0)
-            .child(col().px(12.0).child(text("export").font(status_style()).color(kit.c.text_base)))
+            .child(overlay_head(kit, "export", "ctrl+e · export", "esc"))
             .child(
                 col()
                     .key("export-rows")
                     .role("listbox")
                     .label("Exports")
-                    .pt(8.0)
-                    .px(6.0)
-                    .pb(4.0)
-                    .gap(2.0)
                     .children(rows),
-            ),
+            )
+            .child(overlay_foot(
+                kit,
+                "export",
+                &file,
+                "export-foot-file",
+                &count,
+                "export-foot-count",
+            )),
         &kit.elevation.overlay,
     )
 }
 
 /// The All Notes list (GLOSSARY): the browsable list of every note, full-window over the
-/// note — the filter box at the top, every note recent first under it, each row showing its
-/// note's title, relative date, snippet and tags. It is a modal: Esc returns to the note
-/// exactly as it was, Enter opens the chosen row's note in Focus mode, a click opens the row
-/// it landed on.
+/// note and wearing the strip every overlay wears (ticket 04) — a mono head
+/// (`ctrl+o · all notes` left, `esc` right) over a hairline, the filter in the body, every
+/// note recent first under it as ruled rows showing its title, relative date, snippet and
+/// tags, and a foot carrying the keys at its left and the choice's position and the list's
+/// order at its right. It is a modal: Esc returns to the note exactly as it was, Enter opens
+/// the chosen row's note in Focus mode, a click opens the row it landed on.
 fn all_notes_surface(n: &AllNotes, kit: &Kit) -> El {
     let filter = text_input(&n.query, note_style())
         .key("notes-filter")
@@ -1832,12 +1965,15 @@ fn all_notes_surface(n: &AllNotes, kit: &Kit) -> El {
             .role("option")
             .label(shown)
             .w_full()
-            .px(20.0)
+            .px(12.0)
             .py(8.0)
             .gap(2.0)
             .radius(0.0)
-            // The chosen row's fill is the theme's hover state, as the Palette's chosen hit.
-            .fill(if i == n.selected { kit.c.hover } else { Color::TRANSPARENT })
+            // The chosen row sits on the design's elevated surface — never an accent
+            // (ticket 04).
+            .fill(if i == n.selected { kit.c.layer_01 } else { Color::TRANSPARENT })
+            // Every row carries the hairline rule under it (ticket 04).
+            .border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_weak)
             .on_press_tx(move |s: &mut State, _| s.open_listed(i));
         // The title keeps the room it has, cut with an ellipsis, so a long one never pushes
         // the date off the row.
@@ -1897,9 +2033,17 @@ fn all_notes_surface(n: &AllNotes, kit: &Kit) -> El {
             .label("All Notes")
             .grow(1.0)
             .min_h(0.0)
-            .px(20.0)
-            .pt(10.0)
-            .child(text(hint).font(note_style()).color(kit.c.text_muted))
+            .child(
+                // The empty body keeps the table's one rule, so the foot never loses the
+                // line above it.
+                row()
+                    .key("notes-empty")
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_weak)
+                    .child(text(hint).font(note_style()).color(kit.c.text_muted)),
+            )
     } else {
         col()
             .key("notes-rows")
@@ -1907,11 +2051,16 @@ fn all_notes_surface(n: &AllNotes, kit: &Kit) -> El {
             .label("All Notes")
             .grow(1.0)
             .min_h(0.0)
-            .px(12.0)
-            .py(8.0)
-            .gap(2.0)
             .scroll(ScrollSpec { stick_bottom: false })
             .children(rows)
+    };
+
+    // The foot's count names where the choice sits among the rows on screen, and the order
+    // the list keeps them in.
+    let count = if n.rows.is_empty() {
+        "0 of 0".to_owned()
+    } else {
+        format!("{} of {} · newest first", n.selected + 1, n.rows.len())
     };
 
     col()
@@ -1920,12 +2069,22 @@ fn all_notes_surface(n: &AllNotes, kit: &Kit) -> El {
         .label("All Notes")
         .w_full()
         .h_full()
-        .fill(kit.c.bg_base)
+        // The strip's one ground: the design's surface (ticket 04).
+        .fill(kit.c.bg_deep)
         // The modal layer owns Esc (and a click outside, which a full-window surface never
         // gets): it is the one dismissal the note's own fields cannot swallow.
         .modal(true, |s: &mut State| s.close_all_notes())
-        .child(col().px(24.0).pt(16.0).pb(8.0).child(filter))
+        .child(overlay_head(kit, "notes", "ctrl+o · all notes", "esc"))
+        .child(col().px(12.0).pt(8.0).pb(4.0).child(filter))
         .child(listed)
+        .child(overlay_foot(
+            kit,
+            "notes",
+            "↑↓ move · ↵ open",
+            "notes-foot-keys",
+            &count,
+            "notes-foot-count",
+        ))
 }
 
 /// The autosave pump, run at the start of every frame: a change's first frame starts the
@@ -2548,9 +2707,9 @@ mod tests {
 
         rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
         for _ in 0..30 { rt.frame(1.0 / 60.0); } // the selection's fill color settles
-        let hover = blended_hover(&rt);
-        assert_eq!(element(&rt, "palette-row-1").fill, hover, "Down moved the choice to the second hit");
-        assert_ne!(element(&rt, "palette-row-0").fill, hover, "and off the first");
+        let chosen = rt.state.theme.kit().c.layer_01;
+        assert_eq!(element(&rt, "palette-row-1").fill, chosen, "Down moved the choice to the second hit, on the design's elevated surface");
+        assert_ne!(element(&rt, "palette-row-0").fill, chosen, "and off the first");
 
         let (x, y) = rt.find("palette-row-0").expect("the first hit is findable");
         rt.pointer_down(x, y);
@@ -2826,7 +2985,7 @@ mod tests {
         rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
         rt.frame(1.0 / 60.0);
 
-        assert_eq!(element(&rt, "keymap-overlay").fill, kit.c.layer_02, "the overlay is the theme's second layer");
+        assert_eq!(element(&rt, "keymap-overlay").fill, kit.c.bg_deep, "the overlay grounds on the theme's surface");
         assert_eq!(element(&rt, "keymap-chord-0").text_color, Some(kit.c.text_base), "a chord is the base ink");
         assert_eq!(element(&rt, "keymap-what-0").text_color, Some(kit.c.text_muted), "its explanation is muted");
     }
@@ -3853,9 +4012,9 @@ mod tests {
         for _ in 0..30 {
             rt.frame(1.0 / 60.0); // the selection's fill color settles
         }
-        let hover = blended_hover(&rt);
-        assert_eq!(element(&rt, "notes-row-1").fill, hover, "Down moved the choice to the second row");
-        assert_ne!(element(&rt, "notes-row-0").fill, hover, "and off the first");
+        let chosen = rt.state.theme.kit().c.layer_01;
+        assert_eq!(element(&rt, "notes-row-1").fill, chosen, "Down moved the choice to the second row, on the design's elevated surface");
+        assert_ne!(element(&rt, "notes-row-0").fill, chosen, "and off the first");
 
         rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
         rt.frame(1.0 / 60.0);
@@ -4283,17 +4442,17 @@ mod tests {
 
         // The active theme's row is the chosen one the moment the picker opens.
         settle(&mut rt);
-        let hover = blended_hover(&rt);
-        assert_eq!(element(&rt, "theme-row-0").fill, hover, "the gruvbox row is chosen, it being the active theme");
+        let chosen = rt.state.theme.kit().c.layer_01;
+        assert_eq!(element(&rt, "theme-row-0").fill, chosen, "the gruvbox row is chosen, it being the active theme");
         assert_eq!(element(&rt, "theme-row-1").fill, Color::TRANSPARENT, "no other row is");
 
         // Up and Down move the choice, wrapping at both ends.
         press(&mut rt, Key::Up);
         settle(&mut rt);
-        assert_eq!(element(&rt, "theme-row-5").fill, hover, "Up wraps the choice to the last theme");
+        assert_eq!(element(&rt, "theme-row-5").fill, chosen, "Up wraps the choice to the last theme");
         press(&mut rt, Key::Down);
         settle(&mut rt);
-        assert_eq!(element(&rt, "theme-row-0").fill, hover, "Down wraps it back to the first");
+        assert_eq!(element(&rt, "theme-row-0").fill, chosen, "Down wraps it back to the first");
 
         // Esc closes without changing anything: the theme is the gruvbox it was, and the
         // caret is back in the note.
@@ -4430,11 +4589,11 @@ mod tests {
             // The chrome surfaces: the Palette, the All Notes list, the Outline pane, the
             // keymap overlay and the picker itself.
             cmd(&mut rt, 'p');
-            assert_eq!(element(&rt, "palette").fill, kit.c.layer_02, "{}: the Palette floats the theme's second layer", id.name());
+            assert_eq!(element(&rt, "palette").fill, kit.c.bg_deep, "{}: the Palette grounds on the theme's surface", id.name());
             press(&mut rt, Key::Escape);
 
             cmd(&mut rt, 'o');
-            assert_eq!(element(&rt, "all-notes").fill, kit.c.bg_base, "{}: the All Notes list carries the theme's background", id.name());
+            assert_eq!(element(&rt, "all-notes").fill, kit.c.bg_deep, "{}: the All Notes list grounds on the theme's surface", id.name());
             press(&mut rt, Key::Escape);
 
             rt.key(KeyEvent { key: Key::Command('o'), mods: Mods { shift: true, ..Mods::default() } });
@@ -4445,14 +4604,14 @@ mod tests {
 
             rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
             rt.frame(1.0 / 60.0);
-            assert_eq!(element(&rt, "keymap-overlay").fill, kit.c.layer_02, "{}: the keymap overlay floats the theme's second layer", id.name());
+            assert_eq!(element(&rt, "keymap-overlay").fill, kit.c.bg_deep, "{}: the keymap overlay grounds on the theme's surface", id.name());
             rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
             rt.frame(1.0 / 60.0);
 
             cmd(&mut rt, 't');
             settle(&mut rt);
-            assert_eq!(element(&rt, "theme-picker").fill, kit.c.layer_02, "{}: the picker floats the theme's second layer", id.name());
-            assert_eq!(element(&rt, &format!("theme-row-{}", id.position())).fill, blended_hover(&rt), "{}: its own row is the chosen one", id.name());
+            assert_eq!(element(&rt, "theme-picker").fill, kit.c.bg_deep, "{}: the picker grounds on the theme's surface", id.name());
+            assert_eq!(element(&rt, &format!("theme-row-{}", id.position())).fill, kit.c.layer_01, "{}: its own row is the chosen one, on the design's elevated surface", id.name());
         }
     }
 
@@ -4485,11 +4644,11 @@ mod tests {
 
         cmd(&mut rt, 'e');
         assert!(rt.find("export-picker").is_some(), "Ctrl+E opens the export picker");
-        assert_eq!(element(&rt, "export-name-0").text.as_deref(), Some("Markdown"), "markdown is the picker's first row");
+        assert_eq!(element(&rt, "export-name-0").text.as_deref(), Some("markdown"), "markdown is the picker's first row, its name in prose");
         assert_eq!(element(&rt, "export-name-1").text.as_deref(), Some("PDF"), "PDF is the picker's second row");
         settle(&mut rt);
-        let hover = blended_hover(&rt);
-        assert_eq!(element(&rt, "export-row-0").fill, hover, "the markdown row is the chosen one when the picker opens");
+        let chosen = rt.state.theme.kit().c.layer_01;
+        assert_eq!(element(&rt, "export-row-0").fill, chosen, "the markdown row is the chosen one when the picker opens, on the design's elevated surface");
 
         // A click on the markdown row chooses it: the picker closes, the save dialog opens.
         let (x, y) = rt.find("export-row-0").expect("the markdown row is findable");
@@ -4759,6 +4918,157 @@ mod tests {
         assert!(rt.find("export-picker").is_none(), "Esc closes the picker");
         type_keys(&mut rt, "hi");
         assert_eq!(note_text(&rt), "hi", "and the note is where the caret returns");
+    }
+
+    /// Ticket 04's strip language, the Palette: the head carries the chord and the name at
+    /// its left and the dismiss hint at its right over a hairline, the foot the keys and the
+    /// choice's position — all mono, all theme tokens, on the design's one ground.
+    #[test]
+    fn the_palette_wears_the_strip_head_and_foot() {
+        let dir = TempDir::new().unwrap();
+        let seed = Store::open(dir.path().join("notes.db"), PASSPHRASE).unwrap();
+        seed.save_note("# wax tablets\n", 1_700_000_000.0).unwrap();
+        drop(seed);
+
+        let mut rt = rt_over(&dir);
+        cmd(&mut rt, 'p');
+        assert_eq!(
+            element(&rt, "palette-head-label").text.as_deref(),
+            Some("ctrl+p · palette"),
+            "the head names the chord and the surface"
+        );
+        assert_eq!(element(&rt, "palette-head-hint").text.as_deref(), Some("esc"), "and carries the dismiss hint");
+        assert_eq!(
+            element(&rt, "palette-foot-keys").text.as_deref(),
+            Some("↑↓ move · ↵ open"),
+            "the foot carries the keys"
+        );
+        assert_eq!(
+            element(&rt, "palette-foot-count").text.as_deref(),
+            Some("0 of 0"),
+            "an empty query counts no rows"
+        );
+
+        type_keys(&mut rt, "wax");
+        assert_eq!(
+            element(&rt, "palette-foot-count").text.as_deref(),
+            Some("1 of 1"),
+            "the count names where the choice sits"
+        );
+    }
+
+    /// Ticket 04's strip language, the All Notes list: the head names the chord, the foot the
+    /// keys and the choice's position with the list's order.
+    #[test]
+    fn the_all_notes_list_wears_the_strip_head_and_foot() {
+        let dir = TempDir::new().unwrap();
+        let now = unix_now();
+        seed_notes(&dir, &[("# one\n", now), ("# two\n", now - 60.0)]);
+
+        let mut rt = rt_over(&dir);
+        cmd(&mut rt, 'o');
+        assert_eq!(element(&rt, "notes-head-label").text.as_deref(), Some("ctrl+o · all notes"));
+        assert_eq!(element(&rt, "notes-head-hint").text.as_deref(), Some("esc"));
+        assert_eq!(element(&rt, "notes-foot-keys").text.as_deref(), Some("↑↓ move · ↵ open"));
+        assert_eq!(
+            element(&rt, "notes-foot-count").text.as_deref(),
+            Some("1 of 2 · newest first"),
+            "the count names the choice's place and the list's order"
+        );
+
+        press(&mut rt, Key::Down);
+        assert_eq!(
+            element(&rt, "notes-foot-count").text.as_deref(),
+            Some("2 of 2 · newest first"),
+            "the count follows the choice"
+        );
+    }
+
+    /// Ticket 04's strip language, the keymap overlay: the head names the toggle and says Esc
+    /// closes, the foot counts the shipped chords.
+    #[test]
+    fn the_keymap_overlay_wears_the_strip_head_and_foot() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(element(&rt, "keymap-head-label").text.as_deref(), Some("? · keymap"));
+        assert_eq!(element(&rt, "keymap-head-hint").text.as_deref(), Some("esc closes"));
+        assert_eq!(element(&rt, "keymap-foot-keys").text.as_deref(), Some("? toggles"));
+        assert_eq!(
+            element(&rt, "keymap-foot-count").text.as_deref(),
+            Some("9 chords"),
+            "nine chords and no more (spec, \"Keymap\")"
+        );
+    }
+
+    /// Ticket 04's strip language, the theme picker: the head names the chord, the foot's
+    /// legend names the three chips every row carries, and the active theme's row is the one
+    /// marked CURRENT — in the accent ink, never a filled surface.
+    #[test]
+    fn the_theme_picker_wears_the_strip_and_marks_the_current_row() {
+        let mut rt = rt_over(&TempDir::new().unwrap());
+        cmd(&mut rt, 't');
+        assert_eq!(element(&rt, "theme-head-label").text.as_deref(), Some("ctrl+t · theme"));
+        assert_eq!(element(&rt, "theme-head-hint").text.as_deref(), Some("esc"));
+        assert_eq!(element(&rt, "theme-foot-keys").text.as_deref(), Some("↑↓ move · ↵ apply"));
+        assert_eq!(
+            element(&rt, "theme-foot-legend").text.as_deref(),
+            Some("ground · ink · accent"),
+            "the legend names the chips"
+        );
+
+        assert!(rt.find("theme-swatch-bg-0").is_some(), "each row carries its three role chips");
+        assert!(rt.find("theme-current-0").is_some(), "the active theme's row is the marked one");
+        assert_eq!(element(&rt, "theme-current-0").text.as_deref(), Some("CURRENT"));
+        assert_eq!(
+            element(&rt, "theme-current-0").text_color,
+            Some(rt.state.theme.kit().c.text_accent),
+            "the mark is accent ink, not a filled surface"
+        );
+        assert!(rt.find("theme-current-1").is_none(), "and no other row is");
+    }
+
+    /// Ticket 04's strip language, the export picker: the head names the chord, each row its
+    /// name in prose with the muted line under it, and the foot the chosen kind's default
+    /// file at its left and the note's size and write key at its right.
+    #[test]
+    fn the_export_picker_wears_the_strip_and_names_the_default_file() {
+        let dir = TempDir::new().unwrap();
+        let mut rt = rt_over(&dir);
+        type_keys(&mut rt, "# wax tablets");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "wipe, write, wipe.");
+        cmd(&mut rt, 'e');
+        assert_eq!(element(&rt, "export-head-label").text.as_deref(), Some("ctrl+e · export"));
+        assert_eq!(element(&rt, "export-head-hint").text.as_deref(), Some("esc"));
+        assert_eq!(
+            element(&rt, "export-name-0").text.as_deref(),
+            Some("markdown"),
+            "the row's name is prose"
+        );
+        assert_eq!(
+            element(&rt, "export-what-0").text.as_deref(),
+            Some("the stored source, byte for byte"),
+            "with the muted line under it"
+        );
+        assert_eq!(
+            element(&rt, "export-foot-file").text.as_deref(),
+            Some("wax-tablets.md"),
+            "the foot names the chosen kind's default file"
+        );
+        assert_eq!(
+            element(&rt, "export-foot-count").text.as_deref(),
+            Some("6 words · 1 KB · ↵ write"),
+            "and the note's size with the write key"
+        );
+
+        // The PDF row takes the choice, and the foot follows it.
+        press(&mut rt, Key::Down);
+        assert_eq!(
+            element(&rt, "export-foot-file").text.as_deref(),
+            Some("wax-tablets.pdf"),
+            "the foot names the chosen kind's own default file"
+        );
     }
 
     /// The launch over a sealed store, end to end (ticket 15): the prompt is the whole

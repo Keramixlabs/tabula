@@ -504,8 +504,9 @@ fn typst_string(text: &str, out: &mut String) {
 mod tests {
     use super::*;
 
-    /// One representative prose face, the one the compile tests typeset with.
-    const INTER: &[u8] = include_bytes!("../../tabula/assets/fonts/Inter-Regular.ttf");
+    /// One representative prose face, the one the compile tests typeset with — the serif the
+    /// app itself embeds (ticket 02's faces).
+    const SERIF: &[u8] = include_bytes!("../../tabula/assets/fonts/SourceSerif4-Regular.ttf");
 
     /// Every construct the ticket names converts: headings, lists including task lists,
     /// GFM tables, fenced code and links, over one representative note (ticket 13's
@@ -563,7 +564,7 @@ fn main() {}
         assert!(typst.contains("\\#set text\\(size\\: 100pt\\)"), "the markup-shaped characters are escaped");
         assert!(typst.contains("_lie_"), "what comrak read as emphasis converts as emphasis");
         assert!(
-            compile("a #set text(size: 100pt) *lie*\n", &[INTER]).is_ok(),
+            compile("a #set text(size: 100pt) *lie*\n", &[SERIF]).is_ok(),
             "the escaped source compiles — it was only ever text"
         );
     }
@@ -605,7 +606,7 @@ fn main() {}
     /// A note with nothing in it compiles to a PDF all the same — a blank page, real bytes.
     #[test]
     fn an_empty_note_compiles() {
-        assert!(compile("", &[INTER]).is_ok());
+        assert!(compile("", &[SERIF]).is_ok());
     }
 
     /// A compile with no font to typeset with is a clean error, never a panic.

@@ -6,8 +6,8 @@
 
 use tabula_core::pdf;
 
-const INTER: &[u8] = include_bytes!("../../tabula/assets/fonts/Inter-Regular.ttf");
-const PLEX_MONO: &[u8] = include_bytes!("../../tabula/assets/fonts/IBMPlexMono-Regular.ttf");
+const SERIF: &[u8] = include_bytes!("../../tabula/assets/fonts/SourceSerif4-Regular.ttf");
+const MONO: &[u8] = include_bytes!("../../tabula/assets/fonts/JetBrainsMono-Regular.ttf");
 
 /// The note's exported bytes: markdown to Typst to PDF, over the app's own faces, with the
 /// text a reader can select — never an image of a page (ticket 13's core box, ADR-0003's
@@ -32,7 +32,7 @@ println!(\"harbor\");
 
 [the tide](https://example.com/tide)
 ";
-    let bytes = pdf::compile(source, &[INTER, PLEX_MONO]).expect("the note compiles to a PDF");
+    let bytes = pdf::compile(source, &[SERIF, MONO]).expect("the note compiles to a PDF");
     assert!(bytes.starts_with(b"%PDF-"), "the bytes are a PDF");
 
     let text = pdf_extract::extract_text_from_mem(&bytes).expect("the PDF's text extracts");
@@ -54,7 +54,7 @@ println!(\"harbor\");
 /// exactly the ADR-0003 constraint.
 #[test]
 fn the_export_carries_its_own_font() {
-    let bytes = pdf::compile("# harbor lights\n", &[INTER, PLEX_MONO]).expect("the note compiles");
+    let bytes = pdf::compile("# harbor lights\n", &[SERIF, MONO]).expect("the note compiles");
     let embedded = String::from_utf8_lossy(&bytes);
     assert!(embedded.contains("/FontFile2"), "the PDF embeds its font program");
 }
@@ -64,7 +64,7 @@ fn the_export_carries_its_own_font() {
 #[test]
 fn the_same_note_exports_to_the_same_bytes() {
     let source = "# wax tablets\n\nwipe, write, wipe.\n";
-    let first = pdf::compile(source, &[INTER, PLEX_MONO]).expect("the first export");
-    let second = pdf::compile(source, &[INTER, PLEX_MONO]).expect("the second export");
+    let first = pdf::compile(source, &[SERIF, MONO]).expect("the first export");
+    let second = pdf::compile(source, &[SERIF, MONO]).expect("the second export");
     assert_eq!(first, second, "no clock, no metadata churn: the bytes agree");
 }
