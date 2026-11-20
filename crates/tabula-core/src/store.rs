@@ -4,7 +4,8 @@
 //! lives only in an in-process connection, and every save re-seals the whole file atomically.
 //! Notes keep raw source verbatim plus derived columns (title, tags, timestamps) for
 //! indexing, and an FTS5 virtual table mirrors each Note for the Palette and All Notes
-//! search, ranked with recency favored. Notes have no deletion path in v1.
+//! search, ranked with recency favored. Delete is the store's one destructive verb —
+//! explicit, never automatic (ADR-0006) — and there is no other.
 
 use std::path::{Path, PathBuf};
 
@@ -204,6 +205,23 @@ impl Store {
         self.index(id, source, &title, &tags)?;
         self.persist()?;
         Ok(())
+    }
+
+    /// Deletes the Note `id` — the store's one destructive verb (ADR-0006): the note's row
+    /// and its FTS mirror leave together in one transaction, and the whole file re-seals at
+    /// rest on the way out (ADR-0004). Returns whether anything was removed: a note the
+    /// store does not hold is a clean no-op, the store exactly what it was.
+    pub fn delete_note(&self, id: NoteId) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        if tx.execute("DELETE FROM notes WHERE id = ?1", [id])? == 0 {
+            // Nothing was removed: the transaction rolls back as it drops, and the file is
+            // never re-sealed over it.
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM notes_fts WHERE note_id = ?1", [id])?;
+        tx.commit()?;
+        self.persist()?;
+        Ok(true)
     }
 
     /// A note's raw source, frontmatter and body exactly as saved.

@@ -78,6 +78,15 @@
 //! file, and the snapshot opens as a store in its own right). The Palette stays open and its
 //! foot writes the result — `backup · written · <file>` — until the query changes.
 
+//! The store's one destructive verb, **delete** (ticket 08, ADR-0006), is a second Palette
+//! command — `!`-led, listed after backup — offered only while the open note is a store note
+//! that has already been written: never a fresh, never-saved note, never a File note the app
+//! does not own the buffer of. Enter turns the command row itself into the question —
+//! `delete this note? no undo` with `↵ yes · esc keeps it` at its right — no second overlay,
+//! no dialog; any key but Enter cancels the confirm with the store byte-identical, and the
+//! confirming Enter removes the note's row and its FTS mirror from the store and lands the
+//! app on a blank leaf, the deleted note no longer beneath the cursor.
+
 //! The store is sealed at rest (ticket 15, ADR-0004): one passphrase — no YubiKey —
 //! stretches through Argon2id and seals the whole database file under XChaCha20-Poly1305,
 //! so the file on disk holds no readable byte of any note, and a backup snapshot is sealed
@@ -151,6 +160,11 @@ const PALETTE_LIMIT: usize = 8;
 /// The Palette's one command (ticket 07): the backup verb's name, shown as a row while the
 /// query fuzzy-matches it, run by Enter or a click.
 const BACKUP_COMMAND: &str = "backup";
+
+/// The Palette's one destructive verb (ticket 08, ADR-0006): delete, listed after backup
+/// while the query fuzzy-matches it — offered only over a store note that has already been
+/// written, confirmed in the row itself.
+const DELETE_COMMAND: &str = "delete";
 
 /// The passphrase the headless tooling's throwaway store is sealed with (ADR-0004): no
 /// prompt on a tooling run — its database side-effect-free, its goldens exactly what they
@@ -252,13 +266,22 @@ struct State {
 }
 
 /// The fuzzy finder while open: the query being typed, the hits it ranks, the keyboard-chosen
-/// row underlined — and the Palette's one command while the query fuzzy-matches its name
-/// (ticket 07), pinned above the hits, and what it wrote once it has run.
+/// row underlined — the Palette's commands while the query fuzzy-matches their names
+/// (ticket 07's backup, ticket 08's delete after it), pinned above the hits, what backup
+/// wrote once it has run, and delete's confirm while its row is the question.
 struct Palette {
     query: TextEdit,
     /// The backup verb's command row (ticket 07): shown while the query fuzzy-matches its
     /// name, always the first row, one Enter away.
     backup: bool,
+    /// The delete verb's command row (ticket 08): shown while the query fuzzy-matches its
+    /// name and the open note is a saved store note — never a fresh one, never a File note —
+    /// listed after the backup verb's row.
+    delete: bool,
+    /// The delete verb's confirm (ticket 08): the command row has become the question —
+    /// `delete this note? no undo`, `↵ yes · esc keeps it` at its right — and Enter is the
+    /// only key that answers it. Any other key cancels, the store byte-identical.
+    confirming_delete: bool,
     /// The last command's result (ticket 07): the snapshot file backup wrote, written into
     /// the foot until the query changes.
     result: Option<String>,
@@ -898,7 +921,15 @@ impl State {
         let mut query = TextEdit::new("");
         query.focused = true;
         self.edit.focused = false;
-        self.palette = Some(Palette { query, backup: false, result: None, hits: Vec::new(), selected: 0 });
+        self.palette = Some(Palette {
+            query,
+            backup: false,
+            delete: false,
+            confirming_delete: false,
+            result: None,
+            hits: Vec::new(),
+            selected: 0,
+        });
     }
 
     /// Closes the Palette and puts the caret back in the note.
@@ -908,15 +939,20 @@ impl State {
     }
 
     /// Reruns the Palette's search over the store: title, body and tags, recency favored —
-    /// and the backup verb's command row when the query fuzzy-matches its name (ticket 07).
-    /// A file note never sees the row (ticket 05): backup is a store verb, and the app must
-    /// not act on a store it does not own the buffer of. A changed query also clears the last
-    /// command's result: the foot names what was written only until the user asks for
-    /// something else.
+    /// and the command rows the query fuzzy-matches: the backup verb (ticket 07), the delete
+    /// verb after it (ticket 08). A file note never sees either row (ticket 05): both are
+    /// store verbs, and the app must not act on a store it does not own the buffer of. The
+    /// delete verb needs a note to delete, so it never appears over a fresh, never-saved
+    /// note either — only over the store note that is open. A changed query also clears the
+    /// last command's result and any confirm standing: the foot names what was written only
+    /// until the user asks for something else.
     fn refresh_palette(&mut self) {
         let Some(p) = self.palette.as_mut() else { return };
         p.backup = matches!(self.buffer, Buffer::Store { .. })
             && fuzzy_matches_command(&p.query.text, BACKUP_COMMAND);
+        p.delete = matches!(self.buffer, Buffer::Store { note_id: Some(_) })
+            && fuzzy_matches_command(&p.query.text, DELETE_COMMAND);
+        p.confirming_delete = false;
         p.result = None;
         let hits = self.store.search(&p.query.text, PALETTE_LIMIT, unix_now());
         p.hits = hits.expect("the palette search runs");
@@ -939,36 +975,92 @@ impl State {
         self.dirty_since = None;
     }
 
-    /// Runs the row the keyboard chose (Enter): the backup verb when its row is the chosen
-    /// one (ticket 07) — the command runs in place, the Palette staying open so its foot can
-    /// write what it wrote — else the chosen hit's note, which opens and closes the Palette
-    /// over it.
+    /// Runs the row the keyboard chose (Enter): a command row while the choice sits on one —
+    /// the backup verb runs in place, the Palette staying open so its foot can write what it
+    /// wrote; the delete verb turns its own row into the question (ticket 08), and the Enter
+    /// that answers it deletes — else the chosen hit's note, which opens and closes the
+    /// Palette over it.
     fn open_selected(&mut self) {
         let chosen = {
             let Some(p) = self.palette.as_ref() else { return };
-            let backup = p.backup && p.selected == 0;
-            let id = if backup {
-                None
+            // The command rows own the top of the list — backup first (ticket 07), delete
+            // after it (ticket 08) — and the hits follow.
+            let commands = p.backup as usize + p.delete as usize;
+            if p.selected < commands {
+                (
+                    p.backup && p.selected == 0,
+                    p.delete && p.selected == p.backup as usize,
+                    None,
+                )
             } else {
-                let Some(hit) = p.hits.get(p.selected - p.backup as usize) else { return };
-                Some(hit.id)
-            };
-            (backup, id)
+                (false, false, p.hits.get(p.selected - commands).map(|hit| hit.id))
+            }
         };
+        if chosen.1 {
+            // Enter on the delete verb's row: the row is the question the second time round —
+            // the first Enter stands it, the confirming one deletes (ticket 08).
+            let confirming =
+                self.palette.as_ref().expect("the Palette just answered").confirming_delete;
+            if confirming {
+                self.delete_open_note();
+            } else if let Some(p) = self.palette.as_mut() {
+                p.confirming_delete = true;
+            }
+            return;
+        }
         if chosen.0 {
             self.run_backup();
-        } else if let Some(id) = chosen.1 {
+        } else if let Some(id) = chosen.2 {
             self.close_palette();
             self.open_note(id);
         }
     }
 
-    /// Runs the row a click landed on — the backup verb's, or a hit's note (ticket 07).
+    /// Runs the row a click landed on — a command verb's, or a hit's note (tickets 07 and
+    /// 08).
     fn open_hit(&mut self, i: usize) {
         if let Some(p) = self.palette.as_mut() {
             p.selected = i;
         }
         self.open_selected();
+    }
+
+    /// A click on the delete verb's row (ticket 08): the row becomes the question, as Enter
+    /// makes it — and a click on the question cancels it, Enter being the only key that
+    /// answers.
+    fn press_delete_row(&mut self) {
+        let row = self.palette.as_ref().map(|p| p.backup as usize).unwrap_or(0);
+        if let Some(p) = self.palette.as_mut() {
+            p.selected = row;
+            p.confirming_delete = !p.confirming_delete;
+        }
+    }
+
+    /// Cancels the delete verb's confirm (ticket 08): the row is the command again, and the
+    /// store has not lost a byte.
+    fn cancel_delete_confirm(&mut self) {
+        if let Some(p) = self.palette.as_mut() {
+            p.confirming_delete = false;
+        }
+    }
+
+    /// The confirming Enter (ticket 08, ADR-0006): the open note's row and its FTS mirror
+    /// leave the store together — and a blank leaf takes the surface, for the note on screen
+    /// no longer exists, so the buffer never writes to it again: no note id, nothing dirty,
+    /// a fresh editor.
+    fn delete_open_note(&mut self) {
+        let id = match &self.buffer {
+            Buffer::Store { note_id: Some(id) } => *id,
+            _ => return,
+        };
+        if let Err(e) = self.store.delete_note(id) {
+            eprintln!("tabula: deleting the note failed: {e}");
+        }
+        self.close_palette();
+        self.load_source("");
+        self.buffer = Buffer::Store { note_id: None };
+        self.dirty = false;
+        self.dirty_since = None;
     }
 
     /// Runs the Palette's backup verb (ticket 07): the buffer flushes first — the snapshot
@@ -992,11 +1084,12 @@ impl State {
         }
     }
 
-    /// Moves the keyboard's choice through the Palette's rows — the backup verb's command row
-    /// and the hits — wrapping at both ends (ticket 07: one list, the command row index 0).
+    /// Moves the keyboard's choice through the Palette's rows — the command rows and the
+    /// hits, wrapping at both ends (ticket 07: one list, the backup verb's command row
+    /// index 0, the delete verb's after it).
     fn move_palette_selection(&mut self, step: isize) {
         let Some(p) = self.palette.as_mut() else { return };
-        let len = p.backup as isize + p.hits.len() as isize;
+        let len = p.backup as isize + p.delete as isize + p.hits.len() as isize;
         if len == 0 {
             return;
         }
@@ -1950,12 +2043,14 @@ fn fuzzy_matches_command(query: &str, name: &str) -> bool {
 }
 
 /// The Palette (GLOSSARY): the strip every overlay wears (ticket 04) — a mono head
-/// (`ctrl+p · palette` left, `esc` right) over a hairline, the query in the body, the backup
-/// verb's command row (ticket 07) and the ranked hits under it each ruled with the same
-/// hairline, the chosen row sitting on the design's elevated surface, and a foot carrying the
-/// keys at its left — or, once a command has run, the result it wrote (ticket 07) — and the
-/// count of what the query listed at its right. It is a modal — Esc dismisses it, the note
-/// behind it is inert — and Enter runs the chosen row: the backup verb, or a hit's note.
+/// (`ctrl+p · palette` left, `esc` right) over a hairline, the query in the body, the command
+/// rows (ticket 07's backup, ticket 08's delete after it) and the ranked hits under them each
+/// ruled with the same hairline, the chosen row sitting on the design's elevated surface, and
+/// a foot carrying the keys at its left — or, once backup has run, the result it wrote
+/// (ticket 07) — and the count of what the query listed at its right. It is a modal — Esc
+/// dismisses it, the note behind it is inert — and Enter runs the chosen row: a command, or a
+/// hit's note. The delete verb's row turns into its own confirm (ticket 08) instead of
+/// running at once: Enter again deletes, any other key cancels.
 fn palette_overlay(p: &Palette, kit: &Kit) -> El {
     let query = text_input(&p.query, note_style())
         .key("palette-query")
@@ -1967,17 +2062,30 @@ fn palette_overlay(p: &Palette, kit: &Kit) -> El {
             &mut s.palette.as_mut().expect("the query lives while the Palette is open").query
         })
         .on_input_change(|s: &mut State, _| s.refresh_palette())
-        // Up and Down move the chosen hit, not the caret, in the single-line query.
-        .on_input_key(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| match ev.key {
-            Key::Up => {
-                s.move_palette_selection(-1);
-                true
+        // Up and Down move the chosen hit, not the caret, in the single-line query — and
+        // while the delete verb's confirm stands (ticket 08), Enter is the only key that
+        // answers the question: every other key cancels the confirm in place, the store
+        // byte-identical, Esc keeping the Palette's own dismissal on its way past.
+        .on_input_key(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| {
+            if s.palette.as_ref().is_some_and(|p| p.confirming_delete) {
+                if ev.key == Key::Enter {
+                    s.delete_open_note();
+                } else {
+                    s.cancel_delete_confirm();
+                }
+                return ev.key != Key::Escape;
             }
-            Key::Down => {
-                s.move_palette_selection(1);
-                true
+            match ev.key {
+                Key::Up => {
+                    s.move_palette_selection(-1);
+                    true
+                }
+                Key::Down => {
+                    s.move_palette_selection(1);
+                    true
+                }
+                _ => false,
             }
-            _ => false,
         })
         .on_submit(|s: &mut State, _| s.open_selected());
 
@@ -2032,10 +2140,74 @@ fn palette_overlay(p: &Palette, kit: &Kit) -> El {
             )
     });
 
+    // The delete verb's own command row (ticket 08): listed after backup's, mono and
+    // `!`-led — the one destructive verb's own mark — and while its confirm stands the row
+    // is the question itself: `delete this note? no undo` with `↵ yes · esc keeps it` at
+    // the right. No second overlay, no dialog — the same row, turned.
+    let delete_row = p.delete.then(|| {
+        // The delete verb's row follows the backup verb's (ticket 07), so it owns the index
+        // after it — index 0 whenever backup's row is not on screen.
+        let at = p.backup as usize;
+        let (name, hint, hint_key) = if p.confirming_delete {
+            (
+                "delete this note? no undo",
+                "\u{21b5} yes \u{b7} esc keeps it",
+                "palette-delete-answer",
+            )
+        } else {
+            (DELETE_COMMAND, "confirm", "palette-delete-hint")
+        };
+        row()
+            .key(format!("palette-row-{at}"))
+            .role("option")
+            .label(name)
+            .w_full()
+            .px(12.0)
+            .py(6.0)
+            .justify_between()
+            .center_y()
+            .radius(0.0)
+            // The chosen row sits on the design's elevated surface — never an accent
+            // (ticket 04).
+            .fill(if p.selected == at { kit.c.layer_01 } else { Color::TRANSPARENT })
+            // The hairline rule under it separates the command block from the first note
+            // row, as the backup verb's own rule does.
+            .border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_weak)
+            // A click stands the question as Enter does — and a click on the question
+            // cancels it (ticket 08).
+            .on_press_tx(|s: &mut State, _| s.press_delete_row())
+            .child(
+                row()
+                    .key("palette-delete-command")
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        // The `!` mark: the one destructive verb's own mark (ticket 08), the
+                        // accent as ink, never a filled surface.
+                        text("!")
+                            .key("palette-delete-mark")
+                            .font(command_style())
+                            .color(kit.c.text_accent),
+                    )
+                    .child(
+                        text(name)
+                            .key("palette-delete-name")
+                            .font(command_style())
+                            .color(kit.c.text_base),
+                    ),
+            )
+            .child(
+                text(hint)
+                    .key(hint_key)
+                    .font(status_style())
+                    .color(kit.c.text_faint),
+            )
+    });
+
     let rows = p.hits.iter().enumerate().map(|(i, hit)| {
-        // The backup verb's command row owns index 0 while it is on screen (ticket 07); the
-        // hits keep their keys under it.
-        let row = i + p.backup as usize;
+        // The command rows own the top of the list (tickets 07 and 08); the hits keep their
+        // keys under them.
+        let row = i + p.backup as usize + p.delete as usize;
         let shown = if hit.title.is_empty() { "untitled" } else { hit.title.as_str() };
         el()
             .key(format!("palette-row-{row}"))
@@ -2059,7 +2231,7 @@ fn palette_overlay(p: &Palette, kit: &Kit) -> El {
     });
 
     let hint = if p.query.text.is_empty() { "type to search" } else { "no matches" };
-    let results = if p.hits.is_empty() && !p.backup {
+    let results = if p.hits.is_empty() && !p.backup && !p.delete {
         col()
             .key("palette-results")
             .role("listbox")
@@ -2079,16 +2251,23 @@ fn palette_overlay(p: &Palette, kit: &Kit) -> El {
             .key("palette-results")
             .role("listbox")
             .children(backup_row)
+            .children(delete_row)
             .children(rows)
     };
 
-    // The foot's count names what the query listed (ticket 07): the verb's row and the notes
-    // under it, in the quietest ink, at the foot's right end — the legend ticket 04 built.
+    // The foot's count names what the query listed (tickets 07 and 08): the verbs' rows and
+    // the notes under them, in the quietest ink, at the foot's right end — the legend
+    // ticket 04 built.
     let notes = match p.hits.len() {
         1 => "1 note".to_owned(),
         n => format!("{n} notes"),
     };
-    let count = if p.backup { format!("1 verb · {notes}") } else { notes };
+    let verbs = p.backup as usize + p.delete as usize;
+    let count = match verbs {
+        0 => notes,
+        1 => format!("1 verb · {notes}"),
+        n => format!("{n} verbs · {notes}"),
+    };
 
     // The foot's left end: the keys that drive the list — or, once the backup verb has run
     // (ticket 07), the result it wrote, `backup · written · <file>`, the word "written" in
@@ -3427,6 +3606,263 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             "# wax tablets\n\nwipe, write, wipe.\n",
             "the file is untouched"
+        );
+    }
+
+    /// Ticket 08, the delete verb's command row: it appears only while the query fuzzy-matches
+    /// its name AND the open note is a store note that has already been written. A fresh,
+    /// never-saved note has nothing to delete, so no row is offered over it — mono, `!`-led,
+    /// the mark on the accent, the name in the prose ink, the hint in the quietest.
+    #[test]
+    fn the_delete_row_appears_only_for_a_saved_store_note() {
+        let dir = TempDir::new().unwrap();
+        let seed = Store::open(dir.path().join("notes.db"), PASSPHRASE).unwrap();
+        seed.save_note("# wax tablets\n\nwipe, write, wipe.\n", 1_700_000_000.0).unwrap();
+        drop(seed);
+
+        // A fresh note the store has never written: no row, whatever the query spells.
+        let mut rt = rt_over(&dir);
+        cmd(&mut rt, 'p');
+        type_keys(&mut rt, "del");
+        assert!(
+            !rt.elements().into_iter().any(|e| e.label.as_deref() == Some(DELETE_COMMAND)),
+            "no delete row over a note the store has never written"
+        );
+        assert!(shows(&rt, "text", "no matches"), "the query is just a note search");
+        press(&mut rt, Key::Escape);
+
+        // The saved note opened from the store: the row is there, exactly one.
+        cmd(&mut rt, 'p');
+        type_keys(&mut rt, "wax");
+        press(&mut rt, Key::Enter);
+        cmd(&mut rt, 'p');
+        type_keys(&mut rt, "del");
+        assert_eq!(
+            element(&rt, "palette-row-0").label.as_deref(),
+            Some(DELETE_COMMAND),
+            "a query that fuzzy-matches the verb's name pins its row above the hits"
+        );
+        assert_eq!(
+            rt.elements().into_iter().filter(|e| e.label.as_deref() == Some(DELETE_COMMAND)).count(),
+            1,
+            "exactly one delete row is on screen"
+        );
+        assert_eq!(
+            element(&rt, "palette-delete-mark").text.as_deref(),
+            Some("!"),
+            "the row is led by the destructive verb's own mark"
+        );
+        assert_eq!(
+            element(&rt, "palette-delete-mark").text_color,
+            Some(rt.state.theme.kit().c.text_accent),
+            "the mark carries the one accent, an ink never a surface"
+        );
+        assert_eq!(
+            element(&rt, "palette-delete-name").text.as_deref(),
+            Some(DELETE_COMMAND),
+            "the row's text is the verb's name"
+        );
+        assert_eq!(
+            element(&rt, "palette-delete-name").text_color,
+            Some(rt.state.theme.kit().c.text_base),
+            "the verb's name carries the prose ink"
+        );
+        assert_eq!(
+            element(&rt, "palette-delete-hint").text.as_deref(),
+            Some("confirm"),
+            "the right-hand hint names what Enter does"
+        );
+        assert_eq!(
+            element(&rt, "palette-delete-hint").text_color,
+            Some(rt.state.theme.kit().c.text_faint),
+            "the hint carries the quietest ink"
+        );
+        assert_eq!(
+            element(&rt, "palette-foot-count").text.as_deref(),
+            Some("1 verb \u{b7} 0 notes"),
+            "the foot's right end counts the verb the query listed"
+        );
+
+        // The row leaves the moment the query stops spelling it.
+        for _ in 0..3 {
+            press(&mut rt, Key::Backspace);
+        }
+        assert!(
+            !rt.elements().into_iter().any(|e| e.key.as_deref() == Some("palette-delete-mark")),
+            "no mark, no row — the command block is gone"
+        );
+    }
+
+    /// Enter on the delete verb's row turns the row itself into the question (ticket 08) —
+    /// no second overlay, no dialog — and any key but Enter cancels it: the row is the
+    /// command again, the note is exactly where it was, and the store's file has not lost a
+    /// byte. Esc cancels and closes the Palette as usual.
+    #[test]
+    fn cancelling_the_delete_confirm_leaves_the_note_and_the_store_byte_identical() {
+        let dir = TempDir::new().unwrap();
+        let seed = Store::open(dir.path().join("notes.db"), PASSPHRASE).unwrap();
+        seed.save_note("# wax tablets\n\nwipe, write, wipe.\n", 1_700_000_000.0).unwrap();
+        drop(seed);
+
+        let mut rt = rt_over(&dir);
+        cmd(&mut rt, 'p');
+        type_keys(&mut rt, "wax");
+        press(&mut rt, Key::Enter); // the saved note is the buffer now
+        let before = std::fs::read(dir.path().join("notes.db")).unwrap();
+
+        cmd(&mut rt, 'p');
+        type_keys(&mut rt, "del");
+        assert_eq!(element(&rt, "palette-row-0").label.as_deref(), Some(DELETE_COMMAND));
+        press(&mut rt, Key::Enter);
+        // The question: the same row, its own text and its own answer at the right.
+        assert_eq!(
+            element(&rt, "palette-delete-name").text.as_deref(),
+            Some("delete this note? no undo"),
+            "the row became the question"
+        );
+        assert_eq!(
+            element(&rt, "palette-delete-answer").text.as_deref(),
+            Some("\u{21b5} yes \u{b7} esc keeps it"),
+            "the right-hand hint names the two keys that answer"
+        );
+        assert_eq!(
+            element(&rt, "palette-delete-answer").text_color,
+            Some(rt.state.theme.kit().c.text_faint),
+            "the answer hint carries the quietest ink"
+        );
+        assert!(
+            rt.find("palette").is_some(),
+            "the confirm is the row, not a second surface over it"
+        );
+        assert_eq!(note_text(&rt), "# wax tablets", "nothing has happened to the note");
+
+        // Any key but Enter cancels: the row is the command again, the Palette stays.
+        press(&mut rt, Key::Down);
+        assert_eq!(
+            element(&rt, "palette-delete-name").text.as_deref(),
+            Some(DELETE_COMMAND),
+            "the question became the command again"
+        );
+        assert!(rt.find("palette").is_some(), "a cancelled confirm keeps the Palette open");
+
+        // Esc closes the Palette as usual, the note exactly where it was.
+        press(&mut rt, Key::Escape);
+        assert!(rt.find("palette").is_none(), "Esc closed the Palette");
+        assert_eq!(note_text(&rt), "# wax tablets", "the note is untouched");
+        assert_eq!(
+            std::fs::read(dir.path().join("notes.db")).unwrap(),
+            before,
+            "the store's file is byte for byte what it was"
+        );
+        let fresh = Store::open(dir.path().join("notes.db"), PASSPHRASE).unwrap();
+        assert_eq!(
+            fresh.note_count().unwrap(),
+            1,
+            "a fresh launch finds the note exactly where it was"
+        );
+    }
+
+    /// The confirming Enter (ticket 08, ADR-0006): the note's row leaves the store — nothing
+    /// about it is findable, not through a fresh launch either — the other notes survive, and
+    /// the app lands on a blank leaf the buffer never writes back to: what is typed next is a
+    /// note of its own, never a resurrection.
+    #[test]
+    fn confirming_the_delete_removes_the_note_and_lands_on_a_blank_leaf() {
+        let dir = TempDir::new().unwrap();
+        let seed = Store::open(dir.path().join("notes.db"), PASSPHRASE).unwrap();
+        seed.save_note("# wax tablets\n\nwipe, write, wipe.\n", 1_700_000_000.0).unwrap();
+        seed.save_note("# harbor lights\n\nships after dark.\n", 1_700_000_001.0).unwrap();
+        drop(seed);
+
+        let mut rt = rt_over(&dir);
+        cmd(&mut rt, 'p');
+        type_keys(&mut rt, "wax");
+        press(&mut rt, Key::Enter);
+
+        cmd(&mut rt, 'p');
+        type_keys(&mut rt, "del");
+        press(&mut rt, Key::Enter); // the question stands in the row
+        press(&mut rt, Key::Enter); // the confirming Enter deletes
+
+        assert!(rt.find("palette").is_none(), "the Palette closed over the leaf that follows");
+        assert_eq!(note_text(&rt), "", "the leaf is blank");
+        assert_eq!(element(&rt, "status-title").text.as_deref(), Some("untitled"));
+        assert_eq!(element(&rt, "status-words").text.as_deref(), Some("0 words"));
+
+        // The note is gone from the store, the other note survives it.
+        assert_eq!(rt.state.store.note_count().unwrap(), 1);
+        assert!(
+            rt.state.store.search("wipe", 10, unix_now()).unwrap().is_empty(),
+            "the deleted note is findable by neither its body..."
+        );
+        assert!(
+            rt.state.store.search("tablets", 10, unix_now()).unwrap().is_empty(),
+            "...nor its title"
+        );
+        let fresh = Store::open(dir.path().join("notes.db"), PASSPHRASE).unwrap();
+        let titles: Vec<String> = fresh
+            .list_notes()
+            .unwrap()
+            .into_iter()
+            .map(|note| note.title)
+            .collect();
+        assert_eq!(titles, ["harbor lights"], "a fresh launch lists the other note alone");
+
+        // The buffer never writes to the deleted note again: typing on the blank leaf is a
+        // new note of its own once the debounce writes it.
+        type_keys(&mut rt, "# a new leaf");
+        rt.frame(0.1); // the debounce's clock starts on the frame after the last keystroke
+        rt.frame(AUTOSAVE_DEBOUNCE + 0.1);
+        assert_eq!(
+            rt.state.store.note_count().unwrap(),
+            2,
+            "the blank leaf's typing became its own note"
+        );
+        assert_eq!(
+            rt.state.store.search("wipe", 10, unix_now()).unwrap().len(),
+            0,
+            "the deleted note stays deleted"
+        );
+        assert_eq!(
+            rt.state.store.search("leaf", 10, unix_now()).unwrap().len(),
+            1,
+            "and the new note is findable under its own words"
+        );
+    }
+
+    /// The delete verb's command row never appears for a file note (ticket 08): the app does
+    /// not own the buffer of a file it was handed, so it never offers to destroy one — the
+    /// file least of all.
+    #[test]
+    fn the_delete_row_never_appears_for_a_file_note() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("note.md");
+        std::fs::write(&file, "# wax tablets\n\nwipe, write, wipe.\n").unwrap();
+        let seed = Store::open(dir.path().join("notes.db"), PASSPHRASE).unwrap();
+        seed.save_note("# harbor lights\n", 1_700_000_000.0).unwrap();
+        drop(seed);
+
+        let state = State::open_file(&file, &dir.path().join("notes.db"), PASSPHRASE).unwrap();
+        let mut rt = rt_with(state, typography::WINDOW);
+        cmd(&mut rt, 'p');
+        type_keys(&mut rt, "delete");
+        assert!(
+            !rt.elements().into_iter().any(|e| e.label.as_deref() == Some(DELETE_COMMAND)),
+            "no delete row is offered over a file note"
+        );
+        assert!(
+            shows(&rt, "text", "no matches"),
+            "the query is just a note search over the store"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "# wax tablets\n\nwipe, write, wipe.\n",
+            "the file is untouched"
+        );
+        assert_eq!(
+            rt.state.store.note_count().unwrap(),
+            1,
+            "the store kept every note it holds"
         );
     }
 

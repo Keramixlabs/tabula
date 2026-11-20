@@ -246,6 +246,56 @@ fn the_all_notes_filter_respects_the_limit() {
     assert_eq!(store.filter_notes("thought", 3, NOW).expect("the filter runs").len(), 3);
 }
 
+/// Delete (ADR-0006, ticket 08): the note's row and its FTS mirror leave together — search
+/// and the list no longer find it, the other notes keep their rows, and both stay findable.
+#[test]
+fn a_deleted_note_is_gone_from_search_and_the_list_while_the_others_survive() {
+    let (_dir, store) = harness();
+    let wax = store
+        .save_note("---\ntitle: wax tablets\ntags: [capture]\n---\n\nwipe, write, wipe\n", NOW)
+        .expect("the note saves");
+    store.save_note("# harbor lights\n\nships after dark\n", NOW + 1.0).expect("the note saves");
+
+    assert!(store.delete_note(wax).expect("the delete writes"), "a note the store holds is removed");
+    assert_eq!(store.note_count().expect("the count reads"), 1, "the row is gone");
+    assert!(
+        store.search("wipe", 10, NOW).expect("search runs").is_empty(),
+        "the FTS mirror went with the row"
+    );
+    let titles: Vec<String> = store
+        .list_notes()
+        .expect("the list reads")
+        .into_iter()
+        .map(|note| note.title)
+        .collect();
+    assert_eq!(titles, ["harbor lights"], "the other note survives the list");
+    assert_eq!(
+        store.search("harbor", 10, NOW).expect("search runs").len(),
+        1,
+        "and stays searchable"
+    );
+}
+
+/// Deleting a note the store does not hold (ticket 08) is a clean no-op: nothing is
+/// removed, and the store's own file is byte for byte what it was.
+#[test]
+fn deleting_a_note_the_store_does_not_hold_is_a_clean_no_op() {
+    let (dir, store) = harness();
+    store.save_note("a thought\n", NOW).expect("the note saves");
+    let before = std::fs::read(dir.path().join("notes.db")).expect("the store's file reads");
+
+    assert!(
+        !store.delete_note(99).expect("the delete runs"),
+        "nothing was removed"
+    );
+    assert_eq!(store.note_count().expect("the count reads"), 1);
+    assert_eq!(
+        std::fs::read(dir.path().join("notes.db")).expect("the store's file reads"),
+        before,
+        "the store's file is byte for byte what it was"
+    );
+}
+
 /// The Backup command's storage half (ticket 14): a snapshot taken at a fixed clock lands
 /// in the backups directory beside the live database, its own name carrying that clock to
 /// the millisecond and the live file's stem, and nothing else appears there.
