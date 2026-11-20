@@ -126,6 +126,32 @@ pub fn relative_date(age_seconds: f64) -> String {
     }
 }
 
+/// A Note's edited date as the absolute short form the All Notes table's wide rows carry
+/// (ticket 09): `12 Mar`, the day and the month in UTC, whichever year it was — the date that
+/// does not drift as the clock runs, where [`relative_date`] is the narrow window's form.
+pub fn short_date(unix_seconds: f64) -> String {
+    let days = (unix_seconds / 86_400.0).floor() as i64;
+    let [_, month, day] = civil_from_days(days);
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!("{day} {}", MONTHS[(month - 1) as usize])
+}
+
+/// The civil date `[year, month 1–12, day 1–31]` that `days` after the Unix epoch runs
+/// from, UTC — Howard Hinnant's `civil_from_days`, pure arithmetic, no calendar library.
+fn civil_from_days(days: i64) -> [i64; 3] {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    [if month <= 2 { yoe + era * 400 + 1 } else { yoe + era * 400 }, month, day]
+}
+
 /// Reads the two app-indexed keys out of raw frontmatter text (delimiters included): `title`
 /// as a plain scalar, `tags` as a list of strings — `[a, b]` inline or one `- item` per line.
 /// No other key is interpreted, and no value beyond those shapes: everything else is the
@@ -182,4 +208,20 @@ fn inline_list(value: &str) -> Vec<String> {
         return Vec::new();
     };
     inner.split(',').map(strip_scalar).filter(|t| !t.is_empty()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The absolute short form names the day and the month in UTC, whichever year it was,
+    /// and a day's own clock never moves it: the epoch's first day, a leap day the civil
+    /// arithmetic has to place, and the last second of a day all read as themselves.
+    #[test]
+    fn the_short_date_names_the_day_and_month_in_utc() {
+        assert_eq!(short_date(0.0), "1 Jan");
+        assert_eq!(short_date(951_782_400.0), "29 Feb", "the year 2000's leap day");
+        assert_eq!(short_date(1_741_737_600.0), "12 Mar");
+        assert_eq!(short_date(1_741_737_600.0 + 86_399.0), "12 Mar", "a day's last second is still that day");
+    }
 }

@@ -5,10 +5,15 @@
 //! loop: typing by keys or IME edits the note with undo and redo, autosave persists it into the
 //! single SQLite store once typing stills (`Ctrl+S` forces a write; the session's end flushes
 //! whatever is left), and the **Palette** (`Ctrl+P`) fuzzy-searches every note's title, body and
-//! tags and opens the chosen one. The **All Notes** list (`Ctrl+O`) — the Palette's big brother
-//! — is the browsable list of every note, full-window and recent first, fuzzy-filterable, each
-//! row showing its note's title, relative date, snippet and tags; Enter opens the chosen note
-//! in Focus mode, and Esc returns to the note exactly as it was.
+//! tags and opens the chosen one. The **All Notes** table (`Ctrl+O`) — the Palette's big
+//! brother — is the browsable corpus as a ruled table (ticket 09), full-window and most
+//! recently edited first: a head strip, the query under it at the table's text column, a mono
+//! column header, ruled rows each carrying a two-digit rank in the outer margin, the title,
+//! the note's `#tag` and the edited date — absolute in a wide window, relative under
+//! [`typography::TABLE_FOLD`], where the tag folds inline — and a foot counting the notes with
+//! recency's rule at its right. The filter holds the typing focus; `↓` moves the selection
+//! into the first row, `↑↓` then move it, `↵` opens the selected note in Focus mode, typing
+//! re-filters from any row, and Esc returns to the note exactly as it was.
 //!
 //! The **Outline pane** (`Ctrl+Shift+O`) — the one collapsible side surface — lists the open
 //! note's heading tree, each heading indented by its level; the heading containing the cursor
@@ -120,7 +125,7 @@ use rune_kit::Kit;
 use tabula_core::export;
 use tabula_core::file_mode;
 use tabula_core::pdf;
-use tabula_core::{Block, ListedNote, NoteId, SearchHit, Store, StoreError, derive_title, ends_in_open_fence, headings, merge_blocks, relative_date, split_blocks};
+use tabula_core::{Block, ListedNote, NoteId, SearchHit, Store, StoreError, derive_title, ends_in_open_fence, headings, merge_blocks, relative_date, short_date, split_blocks};
 
 use typography::command_style;
 
@@ -182,6 +187,20 @@ const UNDO_STEPS: usize = 128;
 /// The Outline pane's (GLOSSARY) width: the fixed side strip the note gives up while the pane
 /// is open — the note's own measure logic answers whatever width is left (ticket 09).
 const OUTLINE_WIDTH: f32 = 220.0;
+
+/// The All Notes table's rank gutter (ticket 09): the fixed narrow lane in the outer margin a
+/// row's two-digit rank sits in, always present — recency said out loud, never folding.
+const RANK_GUTTER: f32 = 28.0;
+
+/// The All Notes table's tags column (ticket 09): the fixed lane the `#tag` cells and the
+/// `TAGS` header share, so the column reads down the rows. Under the fold the tag rides
+/// inline after the title instead, and the lane is gone.
+const TAGS_COLUMN: f32 = 128.0;
+
+/// The All Notes table's edited column (ticket 09): the fixed lane the right-aligned date
+/// sits in, so the tags column holds one x on every row, whatever width a row's own date
+/// runs. Under the fold the relative date takes its natural width instead.
+const DATE_COLUMN: f32 = 48.0;
 
 /// How much deeper each heading level sits in the Outline pane than the one above it: the
 /// pane's whole indentation rhythm, one step per level.
@@ -289,9 +308,10 @@ struct Palette {
     selected: usize,
 }
 
-/// The All Notes list (GLOSSARY) while open — the Palette's big brother: the filter being
-/// typed, the rows it leaves (every note recent first when the filter is empty), and the
-/// keyboard-chosen row underlined.
+/// The All Notes table (GLOSSARY, ticket 09) while open — the Palette's big brother: the
+/// filter being typed, the rows it leaves (every note most recently edited first, the rank a
+/// row's place in that order), and the keyboard-chosen row filled on the design's elevated
+/// surface.
 struct AllNotes {
     query: TextEdit,
     rows: Vec<ListedNote>,
@@ -1127,17 +1147,22 @@ impl State {
         self.edit.focused = true;
     }
 
-    /// Reruns the All Notes list's own view of the store: an empty filter lists every note
-    /// recent first, a typed one narrows through the same fuzzy FTS the Palette searches.
+    /// Reruns the All Notes table's own view of the store: an empty filter lists every note
+    /// most recently edited first, a typed one narrows through the same fuzzy FTS the Palette
+    /// searches — and keeps that order, as the foot's rule says: the rank is recency, never
+    /// the FTS's importance.
     fn refresh_all_notes(&mut self) {
         let Some(n) = self.all_notes.as_mut() else { return };
-        let rows = if n.query.text.is_empty() {
+        let mut rows = if n.query.text.is_empty() {
             self.store.list_notes().expect("the All Notes list reads")
         } else {
             self.store
                 .filter_notes(&n.query.text, ALL_NOTES_LIMIT, unix_now())
                 .expect("the All Notes filter runs")
         };
+        rows.sort_by(|a, b| {
+            b.updated_at.partial_cmp(&a.updated_at).expect("a note's clock is never NaN")
+        });
         n.rows = rows;
         n.selected = 0;
     }
@@ -1349,7 +1374,7 @@ fn config_path() -> PathBuf {
 /// and — while they are open — the Palette, the theme picker or the keymap overlay pinned over
 /// them. Every colour on every surface comes from the state's theme's kit (tickets 08 and 11)
 /// — the view names tokens, never colours, and the theme is data the picker swaps.
-fn view(s: &State, _: &mut Cx<State>) -> El {
+fn view(s: &State, cx: &mut Cx<State>) -> El {
     let kit = s.theme.kit();
     // The passphrase prompt is the whole surface while the store is locked (ticket 15):
     // nothing behind it is drawn, and nothing behind it is reachable.
@@ -1357,7 +1382,12 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         return passphrase_surface(lock, &kit);
     }
     if let Some(n) = &s.all_notes {
-        return all_notes_surface(n, &kit);
+        // The table folds under [`typography::TABLE_FOLD`] points of window width: the
+        // surface fills the window, so its own laid-out width is the window's, read through
+        // the framework's tracked layout read (the view re-runs when it crosses the fold).
+        let narrow =
+            cx.layout_with("all-notes", |rect| rect[2] < typography::TABLE_FOLD).unwrap_or(false);
+        return all_notes_surface(n, &kit, narrow);
     }
     let source = s.source();
 
@@ -2508,14 +2538,22 @@ fn export_picker_overlay(p: &ExportPicker, source: &str, kit: &Kit) -> El {
     )
 }
 
-/// The All Notes list (GLOSSARY): the browsable list of every note, full-window over the
-/// note and wearing the strip every overlay wears (ticket 04) — a mono head
-/// (`ctrl+o · all notes` left, `esc` right) over a hairline, the filter in the body, every
-/// note recent first under it as ruled rows showing its title, relative date, snippet and
-/// tags, and a foot carrying the keys at its left and the choice's position and the list's
-/// order at its right. It is a modal: Esc returns to the note exactly as it was, Enter opens
-/// the chosen row's note in Focus mode, a click opens the row it landed on.
-fn all_notes_surface(n: &AllNotes, kit: &Kit) -> El {
+/// The All Notes table (GLOSSARY, ticket 09): the browsable corpus as a ruled table, not a
+/// list you read — full-window over the note, on the design's surface (`bg_deep`) with the
+/// strip every overlay wears (ticket 04): a mono head (`ctrl+o · all notes` left, `esc`
+/// right) over a hairline, the query directly under it in the note's own type, left-aligned
+/// at the table's text column past the rank gutter; a mono column header (`title` / `tags` /
+/// `edited`) over another hairline; ruled rows, most recently edited first, each carrying
+/// its two-digit rank in the outer margin, its title cut to one line, its `#tag`, and its
+/// edited date — absolute (`12 Mar`) in a wide window, relative (`2 d ago`) under
+/// [`typography::TABLE_FOLD`], where the tag folds inline after the title and the rank
+/// gutter never folds; and a foot counting the notes at its left with recency's rule at its
+/// right. The selected row fills the design's elevated surface, never an accent. It is a
+/// modal: the filter holds the typing focus, `↓` moves the selection into the first row and
+/// `↑↓` then move it, `↵` opens the selected note in Focus mode, typing re-filters from
+/// any row, Esc returns to the note exactly as it was, and a click opens the row it landed
+/// on.
+fn all_notes_surface(n: &AllNotes, kit: &Kit, narrow: bool) -> El {
     let filter = text_input(&n.query, note_style())
         .key("notes-filter")
         .label("Filter notes")
@@ -2523,9 +2561,10 @@ fn all_notes_surface(n: &AllNotes, kit: &Kit) -> El {
         .single_line()
         .caret(kit.c.text_base, kit.selection())
         .on_edit(|s: &mut State| {
-            &mut s.all_notes.as_mut().expect("the filter lives while the list is open").query
+            &mut s.all_notes.as_mut().expect("the filter lives while the table is open").query
         })
-        // Typing narrows the rows live, every keystroke (the ticket's filter box).
+        // Typing narrows the rows live, every keystroke (the ticket's filter box), from any
+        // row the selection has moved to.
         .on_input_change(|s: &mut State, _| s.refresh_all_notes())
         // Up and Down move the chosen row, not the caret, in the single-line filter.
         .on_input_key(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| match ev.key {
@@ -2541,56 +2580,93 @@ fn all_notes_surface(n: &AllNotes, kit: &Kit) -> El {
         })
         .on_submit(|s: &mut State, _| s.open_chosen_note());
 
+    // The column header: mono uppercase in the quietest ink, laid out over the columns below
+    // — the rank's lane empty, `title` over the title column, `tags` over the tags lane
+    // (gone under the fold, where the tag rides inline), `edited` at the right gutter —
+    // over a hairline of its own.
+    let columns = row()
+        .key("notes-columns")
+        .w_full()
+        .px(12.0)
+        .py(4.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_weak)
+        .child(el().key("notes-col-rank").w(RANK_GUTTER))
+        .child(
+            text("TITLE")
+                .key("notes-col-title")
+                .font(status_style())
+                .color(kit.c.text_faint),
+        )
+        .child(el().key("notes-col-fill").grow(1.0))
+        .children((!narrow).then(|| {
+            text("TAGS")
+                .key("notes-col-tags")
+                .font(status_style())
+                .color(kit.c.text_faint)
+                .w(TAGS_COLUMN)
+        }))
+        .child(
+            row()
+                .key("notes-col-edited-lane")
+                .w(DATE_COLUMN)
+                .justify_end()
+                .child(
+                    text("EDITED")
+                        .key("notes-col-edited")
+                        .font(status_style())
+                        .color(kit.c.text_faint),
+                ),
+        );
+
     let rows = n.rows.iter().enumerate().map(|(i, listed)| {
         let shown = if listed.title.is_empty() { "untitled" } else { listed.title.as_str() };
-        let mut list_row = col()
+        // The rank: the row's place in recency's order, two digits, always present.
+        let rank = format!("{:02}", i + 1);
+        // The edited date: the absolute short form in a wide window, the relative one under
+        // the fold, where the table's room goes to the title.
+        let edited = if narrow {
+            relative_date(unix_now() - listed.updated_at)
+        } else {
+            short_date(listed.updated_at)
+        };
+        let mut list_row = row()
             .key(format!("notes-row-{i}"))
             .role("option")
             .label(shown)
             .w_full()
             .px(12.0)
             .py(8.0)
-            .gap(2.0)
+            .center_y()
             .radius(0.0)
             // The chosen row sits on the design's elevated surface — never an accent
             // (ticket 04).
             .fill(if i == n.selected { kit.c.layer_01 } else { Color::TRANSPARENT })
             // Every row carries the hairline rule under it (ticket 04).
             .border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_weak)
-            .on_press_tx(move |s: &mut State, _| s.open_listed(i));
-        // The title keeps the room it has, cut with an ellipsis, so a long one never pushes
-        // the date off the row.
-        list_row = list_row
+            .on_press_tx(move |s: &mut State, _| s.open_listed(i))
+            // The rank in the outer margin, in its fixed narrow gutter.
             .child(
-                row()
-                    .key(format!("notes-row-head-{i}"))
-                    .w_full()
-                    .justify_between()
-                    .center_y()
-                    .child(
-                        text(shown)
-                            .key(format!("notes-row-title-{i}"))
-                            .font(note_style())
-                            .color(if i == n.selected { kit.c.text_base } else { kit.c.text_muted })
-                            .shrink()
-                            .mr(12.0)
-                            .truncate(),
-                    )
-                    .child(
-                        text(relative_date(unix_now() - listed.updated_at))
-                            .key(format!("notes-row-date-{i}"))
-                            .font(status_style())
-                            .color(kit.c.text_muted),
-                    ),
-            )
-            // A note with nothing past its title (snippet "") shows no blank line for it.
-            .children((!listed.snippet.is_empty()).then(|| {
-                text(listed.snippet.as_str())
-                    .key(format!("notes-row-snippet-{i}"))
+                text(rank)
+                    .key(format!("notes-row-rank-{i}"))
                     .font(status_style())
-                    .color(kit.c.text_muted)
-                    .truncate()
-            }));
+                    .color(kit.c.text_faint)
+                    .w(RANK_GUTTER),
+            )
+            // The title keeps the room it has, cut with an ellipsis, so a long one never
+            // wraps the row to two lines.
+            .child(
+                text(shown)
+                    .key(format!("notes-row-title-{i}"))
+                    .font(note_style())
+                    .color(kit.c.text_base)
+                    .grow(1.0)
+                    .shrink()
+                    .mr(8.0)
+                    .truncate(),
+            );
+        // The note's tags as `#tag`s: the tags column in a wide window, inline after the
+        // title under the fold; a note with none shows no tags.
         let tags = listed
             .tags
             .split_whitespace()
@@ -2598,14 +2674,28 @@ fn all_notes_surface(n: &AllNotes, kit: &Kit) -> El {
             .collect::<Vec<_>>()
             .join(" ");
         if !tags.is_empty() {
-            list_row = list_row.child(
-                text(tags)
-                    .key(format!("notes-row-tags-{i}"))
-                    .font(status_style())
-                    .color(kit.c.text_muted),
-            );
+            let tag = text(tags)
+                .key(format!("notes-row-tags-{i}"))
+                .font(status_style())
+                .color(kit.c.text_muted);
+            list_row = list_row.child(if narrow { tag } else { tag.w(TAGS_COLUMN).truncate() });
         }
-        list_row
+        // The edited date at the window's right gutter — the row's last cell, its lane
+        // fixed in a wide window so the tags column holds one x on every row; natural
+        // under the fold, where the relative form is the row's only date.
+        let date = text(edited)
+            .key(format!("notes-row-date-{i}"))
+            .font(status_style())
+            .color(kit.c.text_faint);
+        list_row.child(if narrow {
+            date
+        } else {
+            row()
+                .key(format!("notes-row-edited-{i}"))
+                .w(DATE_COLUMN)
+                .justify_end()
+                .child(date)
+        })
     });
 
     let hint = if n.query.text.is_empty() { "no notes yet" } else { "no matches" };
@@ -2638,13 +2728,23 @@ fn all_notes_surface(n: &AllNotes, kit: &Kit) -> El {
             .children(rows)
     };
 
-    // The foot's count names where the choice sits among the rows on screen, and the order
-    // the list keeps them in.
-    let count = if n.rows.is_empty() {
-        "0 of 0".to_owned()
-    } else {
-        format!("{} of {} · newest first", n.selected + 1, n.rows.len())
+    // The foot's left end counts what the query listed; its right says the order's rule, so
+    // a rank is never mistaken for importance.
+    let count = match n.rows.len() {
+        1 => "1 note".to_owned(),
+        len => format!("{len} notes"),
     };
+
+    // The filter line sits directly under the head strip, its text left-aligned at the
+    // table's text column, past the rank gutter.
+    let filter_line = col()
+        .key("notes-filter-line")
+        .w_full()
+        .px(12.0)
+        .pl(12.0 + RANK_GUTTER)
+        .pt(8.0)
+        .pb(6.0)
+        .child(filter);
 
     col()
         .key("all-notes")
@@ -2658,15 +2758,16 @@ fn all_notes_surface(n: &AllNotes, kit: &Kit) -> El {
         // gets): it is the one dismissal the note's own fields cannot swallow.
         .modal(true, |s: &mut State| s.close_all_notes())
         .child(overlay_head(kit, "notes", "ctrl+o · all notes", "esc"))
-        .child(col().px(12.0).pt(8.0).pb(4.0).child(filter))
+        .child(filter_line)
+        .child(columns)
         .child(listed)
         .child(overlay_foot(
             kit,
             "notes",
-            "↑↓ move · ↵ open",
-            "notes-foot-keys",
             &count,
             "notes-foot-count",
+            "rank is recency, not importance",
+            "notes-foot-rule",
         ))
 }
 
@@ -3131,6 +3232,22 @@ mod tests {
             .into_iter()
             .find(|e| e.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("{key} is on screen"))
+    }
+
+    /// The row the All Notes table has selected, by its key's index (ticket 09): the
+    /// `notes-row-N` whose fill is the design's elevated surface — the one ↵ opens.
+    fn selected_row(rt: &Runtime<State>) -> Option<usize> {
+        let chosen = rt.state.theme.kit().c.layer_01;
+        rt.elements()
+            .into_iter()
+            .filter_map(|e| {
+                let key = e.key.as_deref()?;
+                let index = key.strip_prefix("notes-row-")?;
+                (e.fill == chosen && index.chars().all(|c| c.is_ascii_digit()))
+                    .then(|| index.parse().ok())
+                    .flatten()
+            })
+            .max()
     }
 
     /// What the focused block's editor shows: the block's raw markdown source.
@@ -4829,10 +4946,13 @@ mod tests {
         }
     }
 
-    /// Ctrl+O opens the All Notes list — full-window, every row showing its note's title,
-    /// relative date, snippet and tags (ticket 07's first box).
+    /// Ctrl+O opens the All Notes table (ticket 09): full-window, ruled rows most recently
+    /// edited first — each carrying its two-digit rank in the outer margin, its title, its
+    /// `#tag`s and its edited date in the absolute short form — the lanes in order, the
+    /// edited date at the window's right gutter, and the first row selected on the design's
+    /// elevated surface.
     #[test]
-    fn ctrl_o_opens_the_all_notes_list_showing_title_date_snippet_and_tags() {
+    fn ctrl_o_opens_the_all_notes_table_with_rank_title_tags_and_edited() {
         let dir = TempDir::new().unwrap();
         let now = unix_now();
         seed_notes(
@@ -4848,35 +4968,66 @@ mod tests {
 
         let mut rt = rt_over(&dir);
         cmd(&mut rt, 'o');
-        assert!(rt.find("all-notes").is_some(), "Ctrl+O opens the All Notes list");
-        assert!(rt.find("notes-filter").is_some(), "the filter box sits at the top");
-        assert!(rt.find("notes-rows").is_some(), "the rows fill the window");
+        assert!(rt.find("all-notes").is_some(), "Ctrl+O opens the All Notes table");
+        assert!(rt.find("notes-filter").is_some(), "the filter sits under the head strip");
+        assert!(rt.find("notes-columns").is_some(), "the column header rules the rows below it");
 
         assert_eq!(
             element(&rt, "notes-row-0").label.as_deref(),
             Some("harbor lights"),
-            "the most recently updated note leads the list"
+            "the most recently edited note leads the table"
+        );
+        assert_eq!(
+            element(&rt, "notes-row-rank-0").text.as_deref(),
+            Some("01"),
+            "the first row's rank is its place in recency's order"
         );
         assert_eq!(element(&rt, "notes-row-title-0").text.as_deref(), Some("harbor lights"));
-        assert_eq!(element(&rt, "notes-row-date-0").text.as_deref(), Some("just now"));
+        assert!(rt.find("notes-row-tags-0").is_none(), "a note without tags shows an empty lane");
         assert_eq!(
-            element(&rt, "notes-row-snippet-0").text.as_deref(),
-            Some("ships after dark keep their own weather."),
-            "the snippet is the note's first prose past its title"
+            element(&rt, "notes-row-date-0").text.as_deref(),
+            Some(short_date(now).as_str()),
+            "a wide window shows the absolute short form"
         );
-        assert!(rt.find("notes-row-tags-0").is_none(), "a note without tags shows no tags");
+        let chosen = rt.state.theme.kit().c.layer_01;
+        assert_eq!(element(&rt, "notes-row-0").fill, chosen, "the first row is selected when the table opens");
+        assert_ne!(element(&rt, "notes-row-1").fill, chosen, "and only the first");
 
         assert_eq!(element(&rt, "notes-row-1").label.as_deref(), Some("wax tablets"));
-        assert_eq!(element(&rt, "notes-row-date-1").text.as_deref(), Some("2 d ago"));
-        assert_eq!(element(&rt, "notes-row-snippet-1").text.as_deref(), Some("wipe, write, wipe."));
+        assert_eq!(element(&rt, "notes-row-rank-1").text.as_deref(), Some("02"));
+        assert_eq!(
+            element(&rt, "notes-row-date-1").text.as_deref(),
+            Some(short_date(now - 2.0 * 86_400.0).as_str())
+        );
         assert_eq!(
             element(&rt, "notes-row-tags-1").text.as_deref(),
             Some("#capture #quick"),
-            "the frontmatter tags read back as the row's tags"
+            "the frontmatter tags read back as the row's tag column"
         );
-        assert!(rt.find("notes-row-2").is_none(), "every note is on the list, and nothing beyond them");
-    }
+        assert!(rt.find("notes-row-2").is_none(), "every note is on the table, and nothing beyond them");
 
+        // The lanes read left to right — rank, title, tags, edited date at the window's
+        // right gutter — and the column header sits over the title's lane.
+        let x = |key: &str| rt.presented(key).unwrap_or_else(|| panic!("{key} is presented")).0[0];
+        assert!(
+            x("notes-row-rank-1") < x("notes-row-title-1"),
+            "the rank sits in its own gutter left of the title"
+        );
+        assert!(x("notes-row-title-1") < x("notes-row-tags-1"), "the tags sit in their own column");
+        let date = rt.presented("notes-row-date-1").expect("the edited date is presented").0;
+        assert!(
+            (date[0] + date[2] - (typography::WINDOW.0 - 12.0)).abs() < 0.5,
+            "the edited date ends at the window's right gutter"
+        );
+        assert!(
+            (x("notes-col-title") - x("notes-row-title-1")).abs() < 0.5,
+            "the header's `title` sits over the title column"
+        );
+        assert!(
+            (x("notes-col-tags") - x("notes-row-tags-1")).abs() < 0.5,
+            "the header's `tags` sits over the tags column"
+        );
+    }
     /// The list is most-recently-updated first, and the fuzzy filter narrows it live,
     /// keystroke by keystroke, by the same FTS the Palette searches (ticket 07's second box).
     #[test]
@@ -4898,11 +5049,11 @@ mod tests {
         assert_eq!(element(&rt, "notes-row-1").label.as_deref(), Some("prose about wax seals"));
         assert_eq!(element(&rt, "notes-row-2").label.as_deref(), Some("oldest"), "and the oldest note last");
 
-        // Typing narrows the rows live: the non-matching note goes, the title match leads the
-        // body match, exactly as the Palette ranks them.
+        // Typing narrows the rows live: the non-matching note goes, and the table keeps its
+        // own order — most recently edited first, the rank never the FTS's importance.
         type_keys(&mut rt, "wax");
-        assert_eq!(element(&rt, "notes-row-0").label.as_deref(), Some("newest wax"), "a title match leads");
-        assert_eq!(element(&rt, "notes-row-1").label.as_deref(), Some("prose about wax seals"), "a body match follows");
+        assert_eq!(element(&rt, "notes-row-0").label.as_deref(), Some("newest wax"), "the most recently edited match leads");
+        assert_eq!(element(&rt, "notes-row-1").label.as_deref(), Some("prose about wax seals"), "the older match follows");
         assert!(rt.find("notes-row-2").is_none(), "the note that does not match is narrowed away");
 
         // Another term narrows once more: only the note with an `se…` word in it stays.
@@ -4949,30 +5100,38 @@ mod tests {
         assert_eq!(note_text(&rt), "# wax tablets!", "and the opened note is editable, the caret in it");
     }
 
-    /// Up and Down move the chosen row, and a click opens the row it landed on — the list's
-    /// two hands, like the Palette's.
+    /// Down moves the selection from the filter into the rows and Up moves it back, Enter
+    /// opens the row the keyboard chose, and a click opens the row it landed on — the
+    /// table's two hands, like the Palette's (ticket 09's third box).
     #[test]
-    fn the_arrows_move_the_chosen_row_and_a_click_opens_its_note() {
+    fn the_arrows_move_the_selection_and_enter_or_a_click_opens_its_note() {
         let dir = TempDir::new().unwrap();
         let now = unix_now();
         seed_notes(&dir, &[("# first\n", now), ("# second\n", now - 60.0)]);
 
         let mut rt = rt_over(&dir);
         cmd(&mut rt, 'o');
-        assert_eq!(element(&rt, "notes-row-0").label.as_deref(), Some("first"), "the most recent note leads");
+        assert_eq!(element(&rt, "notes-row-0").label.as_deref(), Some("first"), "the most recently edited note leads");
+        assert_eq!(selected_row(&rt), Some(0), "the first row is selected when the table opens");
 
-        rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
-        for _ in 0..30 {
-            rt.frame(1.0 / 60.0); // the selection's fill color settles
-        }
+        press(&mut rt, Key::Down);
+        settle(&mut rt); // the selection's fill color settles
+        assert_eq!(selected_row(&rt), Some(1), "Down moved the selection to the second row's key");
         let chosen = rt.state.theme.kit().c.layer_01;
-        assert_eq!(element(&rt, "notes-row-1").fill, chosen, "Down moved the choice to the second row, on the design's elevated surface");
-        assert_ne!(element(&rt, "notes-row-0").fill, chosen, "and off the first");
+        assert_eq!(element(&rt, "notes-row-1").fill, chosen, "the selected row sits on the design's elevated surface");
+        assert_ne!(element(&rt, "notes-row-0").fill, chosen, "and only it");
+
+        press(&mut rt, Key::Up);
+        settle(&mut rt);
+        assert_eq!(selected_row(&rt), Some(0), "Up moved the selection back to the first row's key");
+        press(&mut rt, Key::Down);
+        settle(&mut rt);
+        assert_eq!(selected_row(&rt), Some(1), "Down moved it again");
 
         rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("all-notes").is_none(), "Enter opens the chosen row");
-        assert_eq!(note_text(&rt), "# second", "the chosen row's note is the one open");
+        assert!(rt.find("all-notes").is_none(), "Enter opens the selected row");
+        assert_eq!(note_text(&rt), "# second", "the selected row's note is the one open");
 
         cmd(&mut rt, 'o');
         let (x, y) = rt.find("notes-row-0").expect("the first row is findable");
@@ -4981,6 +5140,90 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("all-notes").is_none(), "the click opened the row it landed on");
         assert_eq!(note_text(&rt), "# first", "the clicked row's note is the one open");
+    }
+
+    /// The filter keeps the typing focus while the selection sits on a row (ticket 09):
+    /// characters always go to the query, and every keystroke re-filters the rows and
+    /// returns the selection to the first of them.
+    #[test]
+    fn typing_re_filters_from_whichever_row_is_selected() {
+        let dir = TempDir::new().unwrap();
+        let now = unix_now();
+        seed_notes(
+            &dir,
+            &[
+                ("# newest wax\n", now),
+                ("# older wax seals\n", now - 60.0),
+                ("# harbor lights\n", now - 2.0 * 60.0),
+            ],
+        );
+
+        let mut rt = rt_over(&dir);
+        cmd(&mut rt, 'o');
+        press(&mut rt, Key::Down);
+        settle(&mut rt);
+        assert_eq!(selected_row(&rt), Some(1), "the selection sits on the second row");
+
+        type_keys(&mut rt, "wax");
+        assert!(rt.find("notes-row-2").is_none(), "the note that does not match is narrowed away");
+        assert_eq!(selected_row(&rt), Some(0), "the first row of the narrowed table is the selected one again");
+        assert_eq!(element(&rt, "notes-row-0").label.as_deref(), Some("newest wax"), "the query holds the typed characters");
+        assert_eq!(
+            element(&rt, "notes-foot-count").text.as_deref(),
+            Some("2 notes"),
+            "the foot counts what the query listed"
+        );
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(note_text(&rt), "# newest wax", "Enter opens the row the query re-selected");
+    }
+
+    /// Under [`typography::TABLE_FOLD`] points of window width (ticket 09's fourth box): the
+    /// tag folds inline after the title — no tags column or its header — the edited date
+    /// goes relative, and the rank keeps its margin at every width.
+    #[test]
+    fn a_narrow_window_folds_the_tag_inline_and_keeps_the_rank() {
+        let dir = TempDir::new().unwrap();
+        let now = unix_now();
+        seed_notes(
+            &dir,
+            &[
+                ("# harbor lights\n", now),
+                (
+                    "---\ntitle: wax tablets\ntags: [capture, quick]\n---\n\nwipe, write, wipe.\n",
+                    now - 2.0 * 86_400.0,
+                ),
+            ],
+        );
+
+        let mut rt =
+            rt_with(State::open(&dir.path().join("notes.db"), PASSPHRASE), typography::MIN_WINDOW);
+        cmd(&mut rt, 'o');
+        settle(&mut rt); // the fold reads the surface's laid-out width, which settles on open
+
+        assert_eq!(
+            element(&rt, "notes-row-date-1").text.as_deref(),
+            Some("2 d ago"),
+            "the narrow window's edited date is the relative form"
+        );
+        assert!(rt.find("notes-col-tags").is_none(), "the tags column is folded away, header and all");
+        assert_eq!(
+            element(&rt, "notes-row-tags-1").text.as_deref(),
+            Some("#capture #quick"),
+            "the tag still rides the row"
+        );
+
+        // The tag sits inline, on the title's own line and after it; the rank keeps its
+        // margin — the one lane that never folds.
+        let title = rt.presented("notes-row-title-1").expect("the title is presented").0;
+        let tag = rt.presented("notes-row-tags-1").expect("the tag is presented").0;
+        let rank = rt.presented("notes-row-rank-1").expect("the rank is presented").0;
+        assert!(rank[0] < title[0], "the rank keeps its gutter left of the title");
+        assert!(
+            tag[1] < title[1] + title[3] && title[1] < tag[1] + tag[3],
+            "the tag rides the title's own line, inline"
+        );
+        assert!(title[0] < tag[0], "and after it");
     }
 
     /// An empty store's list says so, and no other chord opens a surface over the open list
@@ -5911,10 +6154,11 @@ mod tests {
         );
     }
 
-    /// Ticket 04's strip language, the All Notes list: the head names the chord, the foot the
-    /// keys and the choice's position with the list's order.
+    /// Ticket 04's strip language, the All Notes table: the head names the chord, and —
+    /// since ticket 09 — the foot counts the notes at its left and says recency's rule at
+    /// its right, so a rank is never mistaken for importance.
     #[test]
-    fn the_all_notes_list_wears_the_strip_head_and_foot() {
+    fn the_all_notes_table_wears_the_strip_head_and_foot() {
         let dir = TempDir::new().unwrap();
         let now = unix_now();
         seed_notes(&dir, &[("# one\n", now), ("# two\n", now - 60.0)]);
@@ -5923,18 +6167,23 @@ mod tests {
         cmd(&mut rt, 'o');
         assert_eq!(element(&rt, "notes-head-label").text.as_deref(), Some("ctrl+o · all notes"));
         assert_eq!(element(&rt, "notes-head-hint").text.as_deref(), Some("esc"));
-        assert_eq!(element(&rt, "notes-foot-keys").text.as_deref(), Some("↑↓ move · ↵ open"));
         assert_eq!(
             element(&rt, "notes-foot-count").text.as_deref(),
-            Some("1 of 2 · newest first"),
-            "the count names the choice's place and the list's order"
+            Some("2 notes"),
+            "the foot's left end counts the table's notes"
+        );
+        assert_eq!(
+            element(&rt, "notes-foot-rule").text.as_deref(),
+            Some("rank is recency, not importance"),
+            "the foot's right end says the order's rule"
         );
 
-        press(&mut rt, Key::Down);
+        // The count follows the query, not the selection.
+        type_keys(&mut rt, "one");
         assert_eq!(
             element(&rt, "notes-foot-count").text.as_deref(),
-            Some("2 of 2 · newest first"),
-            "the count follows the choice"
+            Some("1 note"),
+            "a narrowed table counts what the query listed"
         );
     }
 

@@ -10,5 +10,5 @@ mod seal;
 pub mod store;
 
 pub use blocks::{Block, Heading, ends_in_open_fence, heading, headings, merge_blocks, split_blocks};
-pub use note::{derive_title, frontmatter_tags, relative_date, snippet, split_source};
+pub use note::{derive_title, frontmatter_tags, relative_date, short_date, snippet, split_source};
 pub use store::{Error as StoreError, ListedNote, NoteId, SearchHit, Store};

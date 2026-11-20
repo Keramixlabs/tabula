@@ -53,6 +53,11 @@ pub const MIN_WINDOW: (f32, f32) = (420.0, 360.0);
 /// the window gives. Wide windows centre it; narrow ones shrink it edge to edge.
 pub const MEASURE: f32 = 640.0;
 
+/// The window width the All Notes table folds at (ticket 09): narrower than this, the tags
+/// column rides inline after the title and the edited date goes relative; the rank gutter
+/// never folds.
+pub const TABLE_FOLD: f32 = 640.0;
+
 /// The measure's side padding: the blank gutter between the window and the note.
 pub const NOTE_MARGIN: f32 = 48.0;
 

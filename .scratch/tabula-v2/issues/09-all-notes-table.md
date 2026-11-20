@@ -1,0 +1,24 @@
+# 09: All Notes, as the ruled table
+
+**What to build:** All Notes becomes the table: head strip with the label and `esc`, the query in the strip's body, rows ranked in the outer margin with tag and edited columns, a footer with the count and the recency rule. `↑↓` move a selected row, `↵` opens, typing always returns to the filter. Below 640pt the tag folds inline and the date goes relative; the rank never folds.
+
+**Blocked by:** 04
+
+**Status:** resolved
+
+- [x] Rows present rank, title, tag and edited date in their lanes; the first row is selected on open
+- [x] `↓`/`↑` move the selection, `↵` opens the selected note, and typing re-filters from any row
+- [x] At a 420pt window the tag renders inline and the date is relative; the rank keeps its margin
+- [x] Tests cover selection, open, filter-from-anywhere and the narrow fold
+- [ ] Goldens for the full and narrow states land in `goldens/09/` and were checked by eye
+
+## Comments
+
+- The surface keeps ticket 04's strip language and one ground (`bg_deep`, radius 0): the mono head (`ctrl+o · all notes` left, `esc` right) over its hairline; the query directly under it in `note_style()`, left-aligned at the table's text column, past the rank gutter (`RANK_GUTTER` 28pt); then the mono column header — `TITLE` / `TAGS` / `EDITED`, 11.5 mono uppercase in `text_faint`, laid out over the columns below — over a hairline of its own; then the ruled rows; then the foot
+- Rows, most recently edited first, are one line each: the two-digit rank (`01`, `02`, …) in its fixed outer-margin gutter, mono 11.5 `text_faint`; the title in `note_style()` `text_base`, growing to its room and cut with an ellipsis so a row never wraps; the note's tags as `#tag`s in the fixed `TAGS_COLUMN` (128pt) lane, mono 11.5 `text_muted`; and the edited date in a fixed 48pt right-aligned lane ending at the window's right gutter — mono 11.5 `text_faint`. A row's hairline rides under it (`border_weak`), the selected row fills `layer_01`, no radius, no accent tint, and the first row is selected on open. The snippet the v1 list carried is gone — the table is scanned, not read
+- The foot carries the count at its left (`8 notes`, pluralised) and the rule at its right — `rank is recency, not importance`, both mono `text_faint`; the keys legend and the `n of m · newest first` it replaced are gone, as the design's foot names the count and the rule only
+- The edited date is the absolute short form `12 Mar` in a wide window — `tabula-core`'s new `short_date` (day and month, UTC, Howard Hinnant's civil-date arithmetic, no new dependency) — and the relative form the core already computes (`2 d ago`) under the fold; `refresh_all_notes` now re-sorts the filtered rows by `updated_at` descending, so a filter narrows through the same FTS the Palette searches but the table keeps recency's order: the rank never becomes the FTS's importance
+- The fold lands under `typography::TABLE_FOLD` (640pt): the `TAGS` column and its header go, the tag rides inline right after the title on the title's own line, the date takes its natural width and stays relative, and the rank gutter never folds. The view reads the surface's own laid-out width through the framework's tracked `Cx::layout_with("all-notes", …)` read, so the view re-runs when the window crosses the fold — no new state, no resize plumbing
+- Keyboard unchanged where it already held, finished where it did not: the filter keeps the typing focus on open and characters always go to it; `↓` moves the selection from the filter into the rows (the first row already selected on open, so `↓` proceeds to the second), `↑↓` move it with the wrap it had, `↵` opens the selected note and closes the table, Esc closes, a click still opens the row it lands on, and typing re-filters from whichever row is selected — the selection returning to the first row of the narrowed table
+- Tests: `ctrl_o_opens_the_all_notes_table_with_rank_title_tags_and_edited` (the lanes in order, the date at the right gutter, the header over its columns, the first row on `layer_01`) replaces the snippet-and-relative-date test of the v1 list; `the_arrows_move_the_selection_and_enter_or_a_click_opens_its_note` now asserts the selected row's key both ways through the arrows; `typing_re_filters_from_whichever_row_is_selected`, `a_narrow_window_folds_the_tag_inline_and_keeps_the_rank` and `the_all_notes_table_wears_the_strip_head_and_foot` are new, and `the_list_is_recent_first_and_the_filter_narrows_live` keeps every assertion — recency order is what it always showed. `nix develop -c cargo test --workspace` green (110 passed in the tabula binary's suite, 83 across tabula-core's, 0 failed)
+- Goldens deferred to one sweep at the end of the loop (as tickets 01–04 did), so the fifth box stays unticked: `goldens/09/` lands with the end-of-loop golden pass and its by-eye check
