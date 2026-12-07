@@ -1,4 +1,4 @@
-# tabula
+# <img src="crates/tabula/assets/icons/tabula.svg" width="32" height="32" align="absmiddle" alt="" /> tabula
 
 A chromeless, keyboard-first Wayland note taker written in Rust with [GPUI](https://www.gpui.rs/).
 Notes render inline while you read and reveal raw Markdown only for the block holding your cursor, stored either in one passphrase-sealed SQLite database or in standalone `.md` files.
