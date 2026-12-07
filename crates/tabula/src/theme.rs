@@ -1,182 +1,52 @@
-//! tabula's themes: pure data, authored (ADR-0008). A theme is the canvas's token table for
-//! one palette — twelve identity roles spelled as the hexes the design writes — and the kit is
-//! built from them each time the view runs: identity from the table, interaction (hover,
-//! pressed, focus, blends) derived from it. Nothing is derived from a three-colour seed, so
-//! Leaf's neutral surfaces and its green accent survive the trip into the app.
+//! Leaf color tokens and typography constants for live Noctalia and all six static dark themes.
 //!
-//! The gallery (ticket 11) is six dark themes as data — gruvbox, catppuccin-mocha, nord,
-//! tokyo-night, dracula, rose-pine — each one a [`ThemeId`] whose [`ThemeId::theme`] holds its
-//! roles; the picker chooses between them, the app config remembers the choice, and swapping
-//! any of it is data for data here, never a view change.
-//!
-//! The six syntax roles the canvas records (`--color-syn-*`) are not authored here yet: the kit
-//! generates code colours with `SyntaxTheme::from_kit` and exposes no way to set them, so they
-//! wait for the kit change ticket 12 tracks.
+//! Pure data: hex values as `0xRRGGBB`, converted to GPUI colors at the
+//! render layer so this module stays testable without a window.
 
-use rune::color::hex;
-use rune_kit::{Kit, PaletteFocus, PaletteSeed, Radius};
+use crate::config::{MAX_GLASS_OPACITY, MIN_GLASS_OPACITY};
 
-/// A theme's colour, authored as the `#rrggbb` hex the palette's own documentation writes —
-/// parsed once per kit, never spelled as floats.
-fn c(code: &str) -> rune::Color {
-    hex(code).unwrap_or_else(|| panic!("a theme's colour {code} is a #rrggbb hex"))
-}
-
-/// One theme's authored roles: the canvas's token table for that palette (ADR-0008). Twelve
-/// identity roles is all a theme is; every state the app shows is derived from these.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The 19 authored roles, gruvbox (dark).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Roles {
-    /// The note page's ground — the wax surface.
-    pub bg: &'static str,
-    /// The status line and overlay ground: one step below the page.
-    pub surface: &'static str,
-    /// Selected rows, code fences, raised surfaces.
-    pub elevated: &'static str,
-    /// Hairline rules, table borders, quote rails.
-    pub line: &'static str,
-    /// The quietest divider.
-    pub line_soft: &'static str,
-    /// Prose ink.
-    pub text: &'static str,
-    /// Secondary text, list markers, status labels.
-    pub muted: &'static str,
-    /// The quietest text: ranks, counts, hints.
-    pub faint: &'static str,
-    /// The one accent: marks, carets, keys. Never a filled surface.
-    pub accent: &'static str,
-    /// Ink that sits on the accent.
-    pub on_accent: &'static str,
-    /// The save dot when the store has the note.
-    pub known: &'static str,
-    /// Keystrokes still in flight, and nothing else.
-    pub pending: &'static str,
+    pub bg: u32,
+    pub surface: u32,
+    pub elevated: u32,
+    pub line: u32,
+    pub line_soft: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub faint: u32,
+    pub accent: u32,
+    /// `--color-accent`: `rgba(184,187,38,0.14)` — selection bands, not a
+    /// solid surface.
+    pub accent_soft: (u32, f32),
+    pub on_accent: u32,
+    pub known: u32,
+    pub pending: u32,
+    pub syn_key: u32,
+    pub syn_str: u32,
+    pub syn_num: u32,
+    pub syn_fn: u32,
+    pub syn_com: u32,
+    pub syn_punct: u32,
 }
 
-impl Roles {
-    /// The kit every surface is styled from: the authored roles for identity, the kit's own
-    /// derivation for the states that hang off them.
-    pub fn kit(&self, focus: PaletteFocus) -> Kit {
-        let bg = c(self.bg);
-        let text = c(self.text);
-        let accent = c(self.accent);
-        let surface = c(self.surface);
-        let elevated = c(self.elevated);
-        let line = c(self.line);
-        let soft = c(self.line_soft);
-        let muted = c(self.muted);
-        let faint = c(self.faint);
-        let on_accent = c(self.on_accent);
-        let known = c(self.known);
-        let pending = c(self.pending);
-
-        // Identity from the table, states from the kit.
-        let mut kit = Kit::from_palette_focus(PaletteSeed { bg, fg: text, accent }, focus);
-
-        kit.c.page = bg;
-        kit.c.bg_base = bg;
-        kit.c.bg_deep = surface;
-        kit.c.layer_01 = elevated;
-        kit.c.layer_02 = elevated;
-        kit.c.layer_03 = elevated;
-        kit.c.layer_04 = elevated;
-        kit.c.surface_base = bg;
-        kit.c.surface_weak = surface;
-        kit.c.surface_raised = elevated;
-        kit.c.surface_raised_base = elevated;
-        kit.c.surface_raised_hover = elevated;
-        kit.c.surface_float = surface;
-        kit.c.surface_disabled = surface;
-
-        kit.c.text_base = text;
-        kit.c.text_strong = text;
-        kit.c.text_muted = muted;
-        kit.c.text_weak = muted;
-        kit.c.text_faint = faint;
-        kit.c.text_accent = accent;
-        kit.c.text_inverse = on_accent;
-        kit.c.text_contrast = on_accent;
-
-        kit.c.icon_base = text;
-        kit.c.icon_muted = muted;
-        kit.c.icon_faint = faint;
-        kit.c.icon_accent = accent;
-        kit.c.icon_inverse = on_accent;
-
-        kit.c.border_base = line;
-        kit.c.border_strong = line;
-        kit.c.border_weak = soft;
-        kit.c.border_muted = soft;
-        kit.c.border_hover = line;
-        kit.c.border_active = accent;
-        kit.c.border_focus = accent;
-
-        kit.c.bg_accent = accent;
-        kit.c.submit_fg = on_accent;
-        kit.c.std_text = text;
-        kit.c.std_border = line;
-        kit.c.std_icon = muted;
-        kit.c.std_icon_invert = on_accent;
-
-        // Square is the signature (ADR-0009): the kit's own components take their radius
-        // from these tokens, so setting them here squares everything the kit draws that
-        // already reads them.
-        kit.radius = Radius { xs: 0.0, sm: 0.0, md: 0.0, lg: 0.0, xl: 0.0 };
-
-        kit.c.success.fg = known;
-        kit.c.success.icon = known;
-        kit.c.warning.fg = pending;
-        kit.c.warning.icon = pending;
-        kit
-    }
-}
-
-/// One theme as data: its authored roles, and where the framework's focus rings take their
-/// colour.
-#[derive(Clone, Copy, Debug)]
-pub struct Theme {
-    /// The canvas's token table for this palette (ADR-0008).
-    pub roles: Roles,
-    /// Where the framework's focus rings take their colour from: the palette's own accent.
-    pub focus: PaletteFocus,
-}
-
-impl Theme {
-    /// The kit every surface is styled from, built from the roles each time the view runs —
-    /// never stored, so the theme stays data.
-    pub fn kit(&self) -> Kit {
-        self.roles.kit(self.focus)
-    }
-}
-
-/// One of the six dark themes the gallery ships (ticket 11): the app's whole palette hangs
-/// off this choice — [`ThemeId::theme`] holds the data, the picker picks it, the app config
-/// remembers it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One of the seven dark themes (live Noctalia + six static palettes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeId {
-    /// gruvbox dark: the palette that shipped first, and the default.
+    Noctalia,
+    #[default]
     Gruvbox,
-    /// catppuccin mocha: the soft dark pastel palette.
     CatppuccinMocha,
-    /// nord: the cold arctic palette.
     Nord,
-    /// tokyo-night: the blue-lit city-night palette.
     TokyoNight,
-    /// dracula: the purple dark palette.
     Dracula,
-    /// rose-pine: the rosy pine-forest dark palette.
     RosePine,
 }
 
-impl Default for ThemeId {
-    /// The theme a launch with no remembered choice opens with: gruvbox.
-    fn default() -> Self {
-        ThemeId::Gruvbox
-    }
-}
-
-/// The gallery the picker lists (spec, "Themes": six dark themes ship in the binary) — in
-/// the picker's display order.
+/// The gallery in display order.
 pub const ALL: &[ThemeId] = &[
+    ThemeId::Noctalia,
     ThemeId::Gruvbox,
     ThemeId::CatppuccinMocha,
     ThemeId::Nord,
@@ -186,10 +56,9 @@ pub const ALL: &[ThemeId] = &[
 ];
 
 impl ThemeId {
-    /// The theme's id, spelled the way the app config and the picker's accessibility labels
-    /// write it.
     pub fn name(&self) -> &'static str {
         match self {
+            ThemeId::Noctalia => "noctalia",
             ThemeId::Gruvbox => "gruvbox",
             ThemeId::CatppuccinMocha => "catppuccin-mocha",
             ThemeId::Nord => "nord",
@@ -199,221 +68,371 @@ impl ThemeId {
         }
     }
 
-    /// The id the config spellings name, or none: an unknown name leaves the choice where it
-    /// was, never a guess.
     pub fn from_name(name: &str) -> Option<ThemeId> {
         ALL.iter().copied().find(|id| id.name() == name)
     }
 
-    /// Where the theme sits in the gallery — the picker's selected row the moment it opens.
     pub fn position(&self) -> usize {
-        ALL.iter().position(|id| id == self).expect("every theme is in the gallery")
+        ALL.iter()
+            .position(|id| id == self)
+            .expect("every theme is in ALL")
     }
 
-    /// The theme's authored roles — the canvas's token table, verbatim (ADR-0008).
     pub fn roles(&self) -> Roles {
         match self {
-            ThemeId::Gruvbox => Roles {
-                bg: "#282828",
-                surface: "#1d2021",
-                elevated: "#3c3836",
-                line: "#504945",
-                line_soft: "#3c3836",
-                text: "#ebdbb2",
-                muted: "#a89984",
-                faint: "#7c6f64",
-                accent: "#b8bb26",
-                on_accent: "#1d2021",
-                known: "#b8bb26",
-                pending: "#d79921",
-            },
-            ThemeId::CatppuccinMocha => Roles {
-                bg: "#1e1e2e",
-                surface: "#181825",
-                elevated: "#313244",
-                line: "#45475a",
-                line_soft: "#313244",
-                text: "#cdd6f4",
-                muted: "#a6adc8",
-                faint: "#7f849c",
-                accent: "#cba6f7",
-                on_accent: "#1e1e2e",
-                known: "#a6e3a1",
-                pending: "#f9e2af",
-            },
-            ThemeId::Nord => Roles {
-                bg: "#2e3440",
-                surface: "#292e39",
-                elevated: "#3b4252",
-                line: "#434c5e",
-                line_soft: "#3b4252",
-                text: "#eceff4",
-                muted: "#d8dee9",
-                faint: "#7b88a1",
-                accent: "#88c0d0",
-                on_accent: "#232831",
-                known: "#a3be8c",
-                pending: "#ebcb8b",
-            },
-            ThemeId::TokyoNight => Roles {
-                bg: "#1a1b26",
-                surface: "#16161e",
-                elevated: "#24283b",
-                line: "#2f3549",
-                line_soft: "#24283b",
-                text: "#c0caf5",
-                muted: "#9aa5ce",
-                faint: "#565f89",
-                accent: "#7aa2f7",
-                on_accent: "#16161e",
-                known: "#9ece6a",
-                pending: "#e0af68",
-            },
-            ThemeId::Dracula => Roles {
-                bg: "#282a36",
-                surface: "#21222c",
-                elevated: "#343746",
-                line: "#44475a",
-                line_soft: "#343746",
-                text: "#f8f8f2",
-                muted: "#a8add0",
-                faint: "#6272a4",
-                accent: "#bd93f9",
-                on_accent: "#21222c",
-                known: "#50fa7b",
-                pending: "#f1fa8c",
-            },
-            ThemeId::RosePine => Roles {
-                bg: "#191724",
-                surface: "#1f1d2e",
-                elevated: "#26233a",
-                line: "#403d52",
-                line_soft: "#26233a",
-                text: "#e0def4",
-                muted: "#908caa",
-                faint: "#6e6a86",
-                accent: "#ebbcba",
-                on_accent: "#191724",
-                known: "#9ccfd8",
-                pending: "#f6c177",
-            },
+            ThemeId::Noctalia => NOCTALIA_FALLBACK,
+            ThemeId::Gruvbox => GRUVBOX,
+            ThemeId::CatppuccinMocha => CATPPUCCIN_MOCHA,
+            ThemeId::Nord => NORD,
+            ThemeId::TokyoNight => TOKYO_NIGHT,
+            ThemeId::Dracula => DRACULA,
+            ThemeId::RosePine => ROSE_PINE,
+        }
+    }
+}
+
+pub(crate) fn blend_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ar = ((a >> 16) & 0xff) as f32;
+    let ag = ((a >> 8) & 0xff) as f32;
+    let ab = (a & 0xff) as f32;
+    let br = ((b >> 16) & 0xff) as f32;
+    let bg = ((b >> 8) & 0xff) as f32;
+    let bb = (b & 0xff) as f32;
+    let r = (ar + (br - ar) * t).round() as u32;
+    let g = (ag + (bg - ag) * t).round() as u32;
+    let bl = (ab + (bb - ab) * t).round() as u32;
+    (r << 16) | (g << 8) | bl
+}
+
+impl Roles {
+    pub fn ground_bg(&self, glass: bool, opacity: f32) -> (u32, f32) {
+        let a = opacity.clamp(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY);
+        (self.bg, if glass { a } else { 1.0 })
+    }
+
+    pub fn surface_bg(&self, glass: bool, opacity: f32) -> (u32, f32) {
+        let a = opacity.clamp(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY);
+        if glass {
+            (blend_rgb(self.surface, self.text, 0.03), (a + 0.06).min(0.96))
+        } else {
+            (self.surface, 1.0)
         }
     }
 
-    /// The theme as data: its roles and where focus rings take their colour.
-    pub fn theme(&self) -> Theme {
-        Theme { roles: self.roles(), focus: PaletteFocus::Accent }
+    pub fn card_bg(&self, glass: bool, opacity: f32) -> (u32, f32) {
+        let a = opacity.clamp(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY);
+        if glass {
+            (
+                blend_rgb(self.elevated, self.text, 0.09),
+                (0.34 + (a - MIN_GLASS_OPACITY) * 0.20).clamp(0.32, 0.48),
+            )
+        } else {
+            (self.elevated, 1.0)
+        }
     }
 
-    /// The kit every surface is styled from — authored identity, derived states.
-    pub fn kit(&self) -> Kit {
-        self.theme().kit()
+    pub fn modal_bg(&self, glass: bool, opacity: f32) -> (u32, f32) {
+        let a = opacity.clamp(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY);
+        if glass {
+            (
+                blend_rgb(self.surface, self.text, 0.04),
+                (a + 0.16).clamp(0.76, 0.94),
+            )
+        } else {
+            (self.surface, 1.0)
+        }
     }
+
+    pub fn row_selected_bg(&self, glass: bool, _opacity: f32) -> (u32, f32) {
+        if glass {
+            (blend_rgb(self.elevated, self.text, 0.10), 0.56)
+        } else {
+            (self.elevated, 1.0)
+        }
+    }
+
+    pub fn edge(&self, glass: bool) -> (u32, f32) {
+        if glass {
+            (self.text, 0.20)
+        } else {
+            (self.line, 1.0)
+        }
+    }
+
+    pub fn edge_soft(&self, glass: bool) -> (u32, f32) {
+        if glass {
+            (self.text, 0.10)
+        } else {
+            (self.line_soft, 1.0)
+        }
+    }
+
+    pub fn edge_accent(&self, glass: bool) -> (u32, f32) {
+        if glass {
+            (self.accent, 0.55)
+        } else {
+            (self.line, 1.0)
+        }
+    }
+
+    pub fn scrim(&self, glass: bool) -> (u32, f32) {
+        if glass {
+            (0x0c0d16, 0.34)
+        } else {
+            (0x000000, 0.27)
+        }
+    }
+}
+
+/// Fallback Noctalia palette (Catppuccin Mocha Sapphire) when host files are absent.
+pub const NOCTALIA_FALLBACK: Roles = Roles {
+    bg: 0x1e1e2e,
+    surface: 0x181825,
+    elevated: 0x313244,
+    line: 0x45475a,
+    line_soft: 0x313244,
+    text: 0xcdd6f4,
+    muted: 0xa6adc8,
+    faint: 0x7f849c,
+    accent: 0x74c7ec,
+    accent_soft: (0x74c7ec, 0.16),
+    on_accent: 0x1e1e2e,
+    known: 0xa6e3a1,
+    pending: 0xf9e2af,
+    syn_key: 0xf38ba8,
+    syn_str: 0xa6e3a1,
+    syn_num: 0xfab387,
+    syn_fn: 0x89b4fa,
+    syn_com: 0x6c7086,
+    syn_punct: 0x9399b2,
+};
+
+pub const GRUVBOX: Roles = Roles {
+    bg: 0x282828,
+    surface: 0x1d2021,
+    elevated: 0x3c3836,
+    line: 0x504945,
+    line_soft: 0x3c3836,
+    text: 0xebdbb2,
+    muted: 0xa89984,
+    faint: 0x7c6f64,
+    accent: 0xb8bb26,
+    accent_soft: (0xb8bb26, 0.14),
+    on_accent: 0x1d2021,
+    known: 0xb8bb26,
+    pending: 0xd79921,
+    syn_key: 0xfb4934,
+    syn_str: 0xb8bb26,
+    syn_num: 0xd3869b,
+    syn_fn: 0xfabd2f,
+    syn_com: 0x928374,
+    syn_punct: 0xa89984,
+};
+
+pub const CATPPUCCIN_MOCHA: Roles = Roles {
+    bg: 0x1e1e2e,
+    surface: 0x181825,
+    elevated: 0x313244,
+    line: 0x45475a,
+    line_soft: 0x313244,
+    text: 0xcdd6f4,
+    muted: 0xa6adc8,
+    faint: 0x7f849c,
+    accent: 0xcba6f7,
+    accent_soft: (0xcba6f7, 0.14),
+    on_accent: 0x1e1e2e,
+    known: 0xa6e3a1,
+    pending: 0xf9e2af,
+    syn_key: 0xcba6f7,
+    syn_str: 0xa6e3a1,
+    syn_num: 0xfab387,
+    syn_fn: 0x89b4fa,
+    syn_com: 0x6c7086,
+    syn_punct: 0x9399b2,
+};
+
+pub const NORD: Roles = Roles {
+    bg: 0x2e3440,
+    surface: 0x292e39,
+    elevated: 0x3b4252,
+    line: 0x434c5e,
+    line_soft: 0x3b4252,
+    text: 0xeceff4,
+    muted: 0xd8dee9,
+    faint: 0x7b88a1,
+    accent: 0x88c0d0,
+    accent_soft: (0x88c0d0, 0.14),
+    on_accent: 0x232831,
+    known: 0xa3be8c,
+    pending: 0xebcb8b,
+    syn_key: 0x81a1c1,
+    syn_str: 0xa3be8c,
+    syn_num: 0xb48ead,
+    syn_fn: 0x88c0d0,
+    syn_com: 0x616e88,
+    syn_punct: 0xd8dee9,
+};
+
+pub const TOKYO_NIGHT: Roles = Roles {
+    bg: 0x1a1b26,
+    surface: 0x16161e,
+    elevated: 0x24283b,
+    line: 0x2f3549,
+    line_soft: 0x24283b,
+    text: 0xc0caf5,
+    muted: 0x9aa5ce,
+    faint: 0x565f89,
+    accent: 0x7aa2f7,
+    accent_soft: (0x7aa2f7, 0.14),
+    on_accent: 0x16161e,
+    known: 0x9ece6a,
+    pending: 0xe0af68,
+    syn_key: 0xbb9af7,
+    syn_str: 0x9ece6a,
+    syn_num: 0xff9e64,
+    syn_fn: 0x7aa2f7,
+    syn_com: 0x565f89,
+    syn_punct: 0x89ddff,
+};
+
+pub const DRACULA: Roles = Roles {
+    bg: 0x282a36,
+    surface: 0x21222c,
+    elevated: 0x343746,
+    line: 0x44475a,
+    line_soft: 0x343746,
+    text: 0xf8f8f2,
+    muted: 0xa8add0,
+    faint: 0x6272a4,
+    accent: 0xbd93f9,
+    accent_soft: (0xbd93f9, 0.14),
+    on_accent: 0x21222c,
+    known: 0x50fa7b,
+    pending: 0xf1fa8c,
+    syn_key: 0xff79c6,
+    syn_str: 0xf1fa8c,
+    syn_num: 0xbd93f9,
+    syn_fn: 0x50fa7b,
+    syn_com: 0x6272a4,
+    syn_punct: 0xf8f8f2,
+};
+
+pub const ROSE_PINE: Roles = Roles {
+    bg: 0x191724,
+    surface: 0x1f1d2e,
+    elevated: 0x26233a,
+    line: 0x403d52,
+    line_soft: 0x26233a,
+    text: 0xe0def4,
+    muted: 0x908caa,
+    faint: 0x6e6a86,
+    accent: 0xebbcba,
+    accent_soft: (0xebbcba, 0.14),
+    on_accent: 0x191724,
+    known: 0x9ccfd8,
+    pending: 0xf6c177,
+    syn_key: 0x31748f,
+    syn_str: 0xf6c177,
+    syn_num: 0xc4a7e7,
+    syn_fn: 0xebbcba,
+    syn_com: 0x6e6a86,
+    syn_punct: 0x908caa,
+};
+
+/// Leaf typography and card geometry constants.
+pub mod leaf {
+    /// The note column's width at 1.0x scale.
+    pub const COLUMN_WIDTH: f32 = 680.0;
+    /// The page's top padding.
+    pub const TOP_PADDING: f32 = 120.0;
+    /// Breathing space at the narrow window's edges.
+    pub const NARROW_GAP: f32 = 48.0;
+
+    /// Serif prose: 17px / 1.72.
+    pub const BODY_SIZE: f32 = 17.0;
+    pub const BODY_LINE_HEIGHT: f32 = 1.72;
+    /// The h1 the frame shows: 42px, regular weight.
+    pub const H1_SIZE: f32 = 42.0;
+    /// h2: 23px, italic, regular.
+    pub const H2_SIZE: f32 = 23.0;
+    /// Prose blocks' vertical rhythm: the frame's `margin-top: 22px`, h2's 40.
+    pub const BLOCK_GAP: f32 = 22.0;
+    pub const H2_GAP: f32 = 40.0;
+
+    /// The eyebrow above the note: mono 12px, upper-case, tracked.
+    pub const EYEBROW_SIZE: f32 = 12.0;
+    /// Raw source and formatted fences: mono 15px / 1.7.
+    pub const RAW_SIZE: f32 = 15.0;
+    pub const RAW_LINE_HEIGHT: f32 = 1.7;
+    /// The active/fence card: `padding: 13px 19px`, a 2px accent left border,
+    /// square corners, `--color-elevated` ground.
+    pub const CARD_PAD_Y: f32 = 13.0;
+    pub const CARD_PAD_X: f32 = 19.0;
+    pub const CARD_BORDER: f32 = 2.0;
+
+    /// Task rows: 17px, the 9×9 box.
+    pub const TASK_SIZE: f32 = 17.0;
+    pub const TASK_LINE_HEIGHT: f32 = 1.72;
+    pub const CHECKBOX: f32 = 9.0;
+
+    /// Status line: 30px tall, mono 13px, on `--color-surface`.
+    pub const STATUS_HEIGHT: f32 = 30.0;
+    pub const STATUS_SIZE: f32 = 13.0;
+    /// The save dot: 5×5, `--color-known` when flushed, amber (`--color-pending`) when dirty.
+    pub const SAVE_DOT: f32 = 5.0;
+
+    /// Subtle rounded edges (`--radius-glass` = 6px) for modals, cards, and frames.
+    pub const GLASS_RADIUS: f32 = 6.0;
+    pub const CONTROL_RADIUS: f32 = 4.0;
+    pub const CHECKBOX_RADIUS: f32 = 2.0;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The gruvbox kit carries the canvas's gruvbox: the design's ground, its ink, and the one
-    /// green accent — not the framework's default and not a seed's derivation.
     #[test]
-    fn the_gruvbox_kit_carries_the_canvass_gruvbox() {
-        let kit = ThemeId::Gruvbox.kit();
-        assert_eq!(kit.c.bg_base, c("#282828"), "the page ground is gruvbox's #282828");
-        assert_eq!(kit.c.bg_deep, c("#1d2021"), "the status line ground is the design's surface");
-        assert_eq!(kit.c.layer_01, c("#3c3836"), "raised surfaces are the design's elevated");
-        assert_eq!(kit.c.text_base, c("#ebdbb2"), "prose ink is gruvbox's #ebdbb2");
-        assert_eq!(kit.c.text_accent, c("#b8bb26"), "the accent is the design's green, not the yellow");
-        assert!(kit.dark, "gruvbox dark is a dark theme");
+    fn gruvbox_matches_the_canvas_token_table() {
+        // The values the canvas's own token export shows for gruvbox.
+        let r = GRUVBOX;
+        assert_eq!(r.bg, 0x282828);
+        assert_eq!(r.surface, 0x1d2021);
+        assert_eq!(
+            r.accent, 0xb8bb26,
+            "the v2 spec's green accent, never the v1 yellow"
+        );
+        assert_eq!(r.pending, 0xd79921, "the only amber in the app");
+        assert_eq!(r.syn_key, 0xfb4934);
+        assert_eq!(r.syn_num, 0xd3869b);
+        assert_eq!(r.syn_com, 0x928374);
+        assert_eq!(r.accent_soft, (0xb8bb26, 0.14));
     }
 
-    /// Identity comes from the table, not from the seed: the surfaces are neutral in the sense
-    /// the design means — the page, the status ground and a raised row are three distinct
-    /// values, so no two roles collapse into one.
     #[test]
-    fn the_roles_are_three_dimensions_apart() {
-        for id in ALL {
-            let kit = id.kit();
-            assert_ne!(kit.c.bg_base, kit.c.bg_deep, "{} separates the page from the status ground", id.name());
-            assert_ne!(kit.c.bg_deep, kit.c.layer_01, "{} separates the status ground from a raised row", id.name());
-            assert_ne!(kit.c.layer_01, kit.c.border_base, "{} separates a raised row from a rule", id.name());
-            assert_ne!(kit.c.text_base, kit.c.text_muted, "{} separates prose from its quieter voice", id.name());
-            assert_ne!(kit.c.text_muted, kit.c.text_faint, "{} separates a label from a hint", id.name());
-        }
-    }
-
-    /// The gallery is six dark themes, each its own palette: every kit is dark, no two
-    /// backgrounds or accents agree, and none of them is the framework's neutral default.
-    #[test]
-    fn the_gallery_is_six_distinct_dark_palettes() {
-        assert_eq!(ALL.len(), 6, "the gallery ships exactly the six themes the spec names");
-        let neutral = Kit::neutral(true);
-        for id in ALL {
-            let kit = id.kit();
-            assert!(kit.dark, "{} is a dark theme", id.name());
-            assert_ne!(kit.c.bg_base, neutral.c.bg_base, "{} is not the framework default", id.name());
-            for other in ALL {
-                if other == id {
-                    continue;
-                }
-                assert_ne!(kit.c.bg_base, other.kit().c.bg_base, "{} and {} disagree", id.name(), other.name());
-                assert_ne!(kit.c.text_accent, other.kit().c.text_accent, "{} and {} disagree", id.name(), other.name());
-            }
-        }
-    }
-
-    /// Every role is a `#rrggbb` hex the parser accepts, for every theme — a typo in the table
-    /// fails here rather than at a launch.
-    #[test]
-    fn every_authored_role_parses() {
-        for id in ALL {
-            let r = id.roles();
-            for code in [
-                r.bg, r.surface, r.elevated, r.line, r.line_soft, r.text, r.muted, r.faint, r.accent, r.on_accent,
-                r.known, r.pending,
-            ] {
-                assert!(hex(code).is_some(), "{}'s {code} parses", id.name());
-            }
-        }
-    }
-
-    /// The pending dot is the only amber: it is not the accent, and never equal to it, in any
-    /// theme — "unsaved" has to be unmistakable.
-    #[test]
-    fn the_pending_dot_is_never_the_accent() {
-        for id in ALL {
-            let kit = id.kit();
-            assert_ne!(kit.c.warning.fg, kit.c.text_accent, "{} keeps amber and accent apart", id.name());
-        }
-    }
-
-    /// Every id round-trips through the name the config writes, and an unknown name names
-    /// nothing — the config never guesses a theme.
-    #[test]
-    fn ids_round_trip_through_their_names() {
-        for id in ALL {
-            assert_eq!(ThemeId::from_name(id.name()), Some(*id), "{} round-trips", id.name());
-        }
-        assert_eq!(ThemeId::from_name("solarized-light"), None, "an unknown theme names nothing");
-        assert_eq!(ThemeId::from_name(""), None, "an empty name names nothing");
-    }
-
-    /// The default theme is gruvbox — the one that shipped first — and every theme knows its
-    /// place in the gallery.
-    #[test]
-    fn the_default_theme_is_gruvbox_and_every_theme_knows_its_place() {
-        assert_eq!(ThemeId::default(), ThemeId::Gruvbox, "a launch with no choice opens gruvbox");
+    fn all_themes_are_distinct_and_separate_surfaces() {
+        assert_eq!(ALL.len(), 7);
         for (i, id) in ALL.iter().enumerate() {
-            assert_eq!(id.position(), i, "{} sits at its gallery place", id.name());
+            assert_eq!(id.position(), i);
+            assert_eq!(ThemeId::from_name(id.name()), Some(*id));
+            let r = id.roles();
+            assert_ne!(r.bg, r.surface);
+            assert_ne!(r.surface, r.elevated);
+            assert_ne!(r.elevated, r.line);
+            assert_ne!(r.text, r.muted);
+            assert_ne!(r.muted, r.faint);
+            assert_ne!(r.pending, r.accent);
+            assert_eq!(r.accent_soft.0, r.accent);
+            for other in ALL {
+                if other != id {
+                    assert_ne!(r.accent, other.roles().accent);
+                    if *id != ThemeId::Noctalia && *other != ThemeId::Noctalia {
+                        assert_ne!(r.bg, other.roles().bg);
+                    }
+                }
+            }
         }
-    }
-
-    /// A theme is data: asking twice asks the same thing.
-    #[test]
-    fn asking_for_a_theme_twice_gives_the_same_data() {
-        for id in ALL {
-            assert_eq!(id.kit().c.bg_base, id.kit().c.bg_base, "{}'s kit is built the same way twice", id.name());
-        }
+        assert_eq!(ThemeId::from_name("unknown"), None);
+        assert_eq!(ThemeId::default(), ThemeId::Gruvbox);
     }
 }

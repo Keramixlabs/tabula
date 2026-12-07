@@ -1,30 +1,23 @@
 [package]
 name = "tabula-core"
-description = "tabula's note model and SQLite store: pure Rust, no UI dependency (spec, \"Two crates\")"
+description = "tabula's note model and SQLite store: pure Rust, no UI dependency"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 comrak = "1.0.0"
-# ADR-0001: one SQLite database file is the single note store. `bundled` compiles SQLite in,
-# so the app has no external runtime dependency; FTS5 arrives with the Palette (ticket 02).
-# `serialize` is the seal's other half (ADR-0004, ticket 15): the database lives decrypted
-# only in an in-process connection, so every save serializes it out to re-seal the file.
+# Single SQLite database store (`bundled` compiles SQLite in; `serialize` supports atomic re-sealing).
 rusqlite = { version = "0.38", features = ["bundled", "serialize"] }
-# The store's seal (ADR-0004, ticket 15): Argon2id stretches the passphrase, XChaCha20-
-# Poly1305 seals the whole database file — both pure Rust, so the app's no-system-
-# dependency promise (ADR-0003's spirit) holds; and no YubiKey, per the ADR itself.
+# Store encryption: Argon2id stretches the passphrase, XChaCha20-Poly1305 seals the database file.
 argon2 = "0.5"
 chacha20poly1305 = "0.10"
-# PDF export (ticket 13, ADR-0003): Typst embedded as a library — the note's markdown converts
-# to Typst source and compiles right here, no external tool is ever invoked. `typst-layout`
-# names the `PagedDocument` the compile lays out; `typst-pdf` writes its bytes.
+sha2 = "0.10"
+# Self-contained PDF export via embedded Typst.
 typst = "0.15.1"
 typst-layout = "0.15.1"
 typst-pdf = "0.15.1"
 
 [dev-dependencies]
-# The extract-and-assert half of ticket 13's core test: reads the compiled PDF's text back.
 pdf-extract = "0.12.1"
 tempfile = { workspace = true }

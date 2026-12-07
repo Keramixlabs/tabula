@@ -1,4 +1,4 @@
-//! The construct-mixture round-trip suite (ticket 05): the shapes inline render's blocks take
+//! The construct-mixture round-trip suite: the shapes inline render's blocks take
 //! when a note is *edited* mid-flight, not just authored — a construct whose source was edited
 //! into another construct, a merge that glued two constructs into one block, an empty block the
 //! app wrote between content, a fence left unclosed at the end of the file. Every shape splits

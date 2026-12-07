@@ -27,7 +27,7 @@ pub fn save_source(path: &Path, source: &str) -> io::Result<()> {
 
 /// Writes whole bytes back to the file, atomically — the same sibling-temp-then-rename a
 /// source save performs, for bytes that are not the note's text (a compiled PDF export,
-/// ticket 13). A reader never sees half a file, and a failed write leaves the old file whole.
+/// atomically via a sibling temp file. A reader never sees half a file, and a failed write leaves the old file whole.
 pub fn save_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = sibling_temp(path);
     let written = (|| -> io::Result<()> {

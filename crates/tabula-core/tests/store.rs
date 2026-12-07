@@ -5,7 +5,7 @@
 use tabula_core::{NoteId, Store};
 use tempfile::TempDir;
 
-/// The passphrase every test store here is sealed with (ADR-0004).
+/// The passphrase every test store here is sealed with.
 const PASSPHRASE: &str = "wax and lanterns";
 
 /// A store backed by `notes.db` in a private temp directory that outlives the store.
@@ -159,7 +159,7 @@ fn an_updated_note_is_searched_by_its_new_text_not_its_old() {
 }
 
 /// The All Notes list's unfiltered rows: every note, most recently updated first — an update
-/// moves its note back to the top (ticket 07).
+/// moves its note back to the top.
 #[test]
 fn list_notes_orders_most_recently_updated_first() {
     let (_dir, store) = harness();
@@ -182,7 +182,7 @@ fn list_notes_orders_most_recently_updated_first() {
 }
 
 /// One All Notes row carries everything the row shows: title, tags, the clock it was last
-/// updated, and a snippet of its prose past the title (ticket 07).
+/// updated, and a snippet of its prose past the title.
 #[test]
 fn one_listed_note_carries_title_tags_clock_and_snippet() {
     let (_dir, store) = harness();
@@ -207,7 +207,7 @@ fn one_listed_note_carries_title_tags_clock_and_snippet() {
 
 /// The All Notes filter narrows by title, body and tag through the same FTS the Palette
 /// searches, and an empty filter matches nothing — the unfiltered list is `list_notes`
-/// (ticket 07).
+/// Ordered most-recently-updated first.
 #[test]
 fn the_all_notes_filter_narrows_by_title_body_and_tag() {
     let (_dir, store) = harness();
@@ -246,7 +246,7 @@ fn the_all_notes_filter_respects_the_limit() {
     assert_eq!(store.filter_notes("thought", 3, NOW).expect("the filter runs").len(), 3);
 }
 
-/// Delete (ADR-0006, ticket 08): the note's row and its FTS mirror leave together — search
+/// Delete: the note's row and its FTS mirror leave together — search
 /// and the list no longer find it, the other notes keep their rows, and both stay findable.
 #[test]
 fn a_deleted_note_is_gone_from_search_and_the_list_while_the_others_survive() {
@@ -276,7 +276,7 @@ fn a_deleted_note_is_gone_from_search_and_the_list_while_the_others_survive() {
     );
 }
 
-/// Deleting a note the store does not hold (ticket 08) is a clean no-op: nothing is
+/// Deleting a note the store does not hold is a clean no-op: nothing is
 /// removed, and the store's own file is byte for byte what it was.
 #[test]
 fn deleting_a_note_the_store_does_not_hold_is_a_clean_no_op() {
@@ -296,7 +296,7 @@ fn deleting_a_note_the_store_does_not_hold_is_a_clean_no_op() {
     );
 }
 
-/// The Backup command's storage half (ticket 14): a snapshot taken at a fixed clock lands
+/// The Backup command's storage half: a snapshot taken at a fixed clock lands
 /// in the backups directory beside the live database, its own name carrying that clock to
 /// the millisecond and the live file's stem, and nothing else appears there.
 #[test]
@@ -327,7 +327,7 @@ fn a_backup_lands_timestamped_beside_the_live_database() {
     assert_eq!(entries.len(), 1, "the one backup is the one file in it");
 }
 
-/// The Backup round-trip (ticket 14): the snapshot opens as a store in its own right, passes
+/// The Backup round-trip: the snapshot opens as a store in its own right, passes
 /// SQLite's own integrity check, and holds exactly what the live one does — notes verbatim,
 /// and the FTS mirror every search reads.
 #[test]
@@ -358,7 +358,7 @@ fn a_backup_opens_as_a_valid_store_with_identical_content() {
     assert_eq!(hits[0].id, wax, "and finds the note it mirrors");
 }
 
-/// Two backups never overwrite one another (ticket 14): the second clock's snapshot is its own
+/// Two backups never overwrite one another: the second clock's snapshot is its own
 /// file, and the first stays exactly what it was.
 #[test]
 fn two_backups_are_two_files_and_neither_overwrites_the_other() {
@@ -402,4 +402,98 @@ fn an_empty_store_backs_up_to_an_empty_valid_snapshot() {
     let copy = Store::open(&snapshot, PASSPHRASE).expect("the snapshot opens as a store");
     assert!(copy.integrity_ok().expect("the integrity check runs"));
     assert_eq!(copy.note_count().expect("the count reads"), 0);
+}
+
+#[test]
+fn assets_save_deduplicate_by_hash_and_survive_backups() {
+    let (dir, store) = harness();
+    let payload = b"\x89PNG\r\n\x1a\nfake-image-bytes";
+    let id1 = store.save_asset("image/png", "png", payload, NOW).expect("asset saves");
+    let before = std::fs::read(dir.path().join("notes.db")).expect("read sealed db");
+    let id2 = store.save_asset("image/png", "png", payload, NOW + 1.0).expect("dedups");
+    assert_eq!(id1, id2);
+    assert!(id1.ends_with(".png"));
+    assert_eq!(
+        std::fs::read(dir.path().join("notes.db")).expect("read sealed db"),
+        before,
+        "duplicate save_asset must not re-seal the store on disk"
+    );
+
+    let loaded = store.load_asset(&id1).expect("query").expect("exists");
+    assert_eq!(loaded.mime, "image/png");
+    assert_eq!(loaded.bytes, payload);
+    assert_eq!(store.list_asset_ids().expect("list"), vec![id1.clone()]);
+
+    let snapshot = store.backup(NOW + 2.0).expect("backup");
+    let copy = Store::open(&snapshot, PASSPHRASE).expect("reopen backup");
+    assert_eq!(copy.load_asset(&id1).expect("query").expect("exists").bytes, payload);
+    drop(dir);
+}
+
+#[test]
+fn backup_at_identical_timestamp_returns_existing_snapshot() {
+    let (_dir, store) = harness();
+    store.save_note("a thought\n", NOW).expect("save");
+    store.backup(NOW).expect("first backup");
+    assert!(matches!(
+        store.backup(NOW),
+        Err(tabula_core::StoreError::ExistingSnapshot)
+    ));
+}
+
+#[test]
+fn concurrent_open_on_same_store_returns_locked_until_dropped() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("notes.db");
+    let store = Store::open(&db, PASSPHRASE).expect("first open");
+    assert!(matches!(
+        Store::open(&db, PASSPHRASE),
+        Err(tabula_core::StoreError::Locked)
+    ));
+    drop(store);
+    assert!(Store::open(&db, PASSPHRASE).is_ok());
+}
+
+#[test]
+fn gc_assets_prunes_unreferenced_blobs_and_keeps_referenced() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("notes.db");
+    let store = Store::open(&db, PASSPHRASE).expect("open");
+    let used_id = store.save_asset("image/png", "png", b"used-png", NOW).expect("save used");
+    let orphan_id = store.save_asset("image/png", "png", b"orphan-png", NOW).expect("save orphan");
+    store
+        .save_note(&format!("![keep](tabula-asset://{used_id})\n"), NOW)
+        .expect("save note");
+
+    assert_eq!(store.gc_assets().expect("gc"), 1);
+    assert_eq!(store.list_asset_ids().expect("list"), vec![used_id.clone()]);
+    assert!(store.load_asset(&orphan_id).expect("query").is_none());
+    drop(store);
+
+    let reopened = Store::open(&db, PASSPHRASE).expect("reopen");
+    assert_eq!(reopened.list_asset_ids().expect("list"), vec![used_id]);
+}
+
+#[test]
+fn export_all_and_import_markdown_paths_round_trip() {
+    let dir = TempDir::new().expect("tempdir");
+    let db1 = dir.path().join("store1.db");
+    let store1 = Store::open(&db1, PASSPHRASE).expect("open1");
+    let asset_id = store1.save_asset("image/png", "png", b"png-data", NOW).expect("asset");
+    store1.save_note("# Harbor\n\nFirst.", NOW).expect("n1");
+    store1.save_note("# Harbor\n\nSecond.", NOW + 1.0).expect("n2");
+    store1
+        .save_note(&format!("![pic](tabula-asset://{asset_id})\n"), NOW + 2.0)
+        .expect("n3");
+
+    let out_dir = dir.path().join("export");
+    assert_eq!(store1.export_all_to_dir(&out_dir).expect("export_all"), 3);
+    assert!(out_dir.join("harbor.md").is_file());
+    assert!(out_dir.join("harbor-2.md").is_file());
+    assert!(out_dir.join("assets").join(&asset_id).is_file());
+
+    let db2 = dir.path().join("store2.db");
+    let store2 = Store::open(&db2, PASSPHRASE).expect("open2");
+    assert_eq!(store2.import_markdown_paths(&[out_dir], NOW + 3.0).expect("import"), 3);
+    assert_eq!(store2.note_count().expect("count"), 3);
 }

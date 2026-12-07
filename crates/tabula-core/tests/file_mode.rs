@@ -1,7 +1,7 @@
 //! File mode's IO (GLOSSARY) as a plain library (spec, "Testing Decisions" seam 2): a
 //! `.md` file's source reads and writes back byte for byte — YAML frontmatter, odd keys,
 //! trailing newline and all — a save replaces the file atomically without leaving a temporary
-//! behind, and a missing path is an error, never a fabricated buffer (ticket 06).
+//! behind, and a missing path is an error, never a fabricated buffer.
 
 use std::fs;
 use std::io::ErrorKind;

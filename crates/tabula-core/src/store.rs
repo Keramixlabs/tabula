@@ -1,24 +1,56 @@
-//! The single SQLite note store (ADR-0001): every Note — markdown source, YAML frontmatter,
-//! app metadata — lives in one database file, and there is no per-note file on disk, ever.
-//! The file is sealed at rest (ADR-0004): one passphrase unlocks it, the decrypted database
+//! The single SQLite note store: every Note — markdown source, YAML frontmatter,
+//! app metadata, and binary image assets — lives in one database file.
+//! The file is sealed at rest: one passphrase unlocks it, the decrypted database
 //! lives only in an in-process connection, and every save re-seals the whole file atomically.
 //! Notes keep raw source verbatim plus derived columns (title, tags, timestamps) for
 //! indexing, and an FTS5 virtual table mirrors each Note for the Palette and All Notes
-//! search, ranked with recency favored. Delete is the store's one destructive verb —
-//! explicit, never automatic (ADR-0006) — and there is no other.
+//! search, ranked with recency favored. Delete is explicit, never automatic.
 
+use std::collections::HashSet;
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, MAIN_DB, params};
+use rusqlite::{Connection, MAIN_DB, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 
 use crate::note;
 use crate::seal;
+
+/// URI prefix for images and binary assets stored inside the sealed SQLite database.
+pub const ASSET_URI_PREFIX: &str = "tabula-asset://";
+
+/// Computes a content-addressed asset id (`<16-hex-sha256>.<ext>`).
+pub fn asset_id(bytes: &[u8], ext: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    let clean_ext: String = ext
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let clean_ext = if clean_ext.is_empty() { "bin".to_owned() } else { clean_ext };
+    format!("{hex}.{clean_ext}")
+}
+
+/// One binary asset (image) stored inside the sealed SQLite database.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asset {
+    pub id: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
 
 /// A note's row id in the store.
 pub type NoteId = i64;
 
 /// Everything using the store can fail with. The two refusals the launch's passphrase
-/// prompt answers (ADR-0004) are their own kinds, never a generic error string.
+/// prompt answers are their own kinds, never a generic error string.
 #[derive(Debug)]
 pub enum Error {
     Sqlite(rusqlite::Error),
@@ -34,6 +66,8 @@ pub enum Error {
     /// A backup's snapshot file already exists: a backup never overwrites what it may have
     /// been made from.
     ExistingSnapshot,
+    /// Another `tabula` process or window already holds an exclusive lock on this store file.
+    Locked,
 }
 
 impl std::fmt::Display for Error {
@@ -45,6 +79,7 @@ impl std::fmt::Display for Error {
             Error::NotAStore => write!(f, "the file is not a tabula store"),
             Error::NoFile => write!(f, "the store has no database file of its own"),
             Error::ExistingSnapshot => write!(f, "a snapshot by this name already exists"),
+            Error::Locked => write!(f, "this store is already open in another tabula window"),
         }
     }
 }
@@ -93,7 +128,7 @@ pub struct ListedNote {
     pub snippet: String,
 }
 
-/// One SQLite database file holding every Note — sealed at rest (ADR-0004), decrypted only
+/// One SQLite database file holding every Note — sealed at rest, decrypted only
 /// in the in-process connection it owns. The connection is not `Sync`; the app owns it on
 /// one thread (autosave flushes there too).
 pub struct Store {
@@ -101,20 +136,24 @@ pub struct Store {
     /// The one file the store is sealed in — `None` for an in-memory store nothing
     /// persists.
     path: Option<PathBuf>,
-    /// The passphrase's stretch the file is sealed under (ADR-0004) — derived once per
+    /// The passphrase's stretch the file is sealed under — derived once per
     /// session, the salt and parameters it came with held for every save's re-seal.
     seal: Option<seal::Sealed>,
+    /// Advisory exclusive lock held while this store is open so two windows cannot
+    /// overwrite each other's sealed file.
+    _lock: Option<std::fs::File>,
 }
 
 impl Store {
     /// Opens (creating if absent, sealed) the single note store at `path` under
     /// `passphrase`, with the v1 schema applied. A sealed store is unsealed by the
     /// passphrase — a wrong one refuses cleanly ([`Error::WrongPassphrase`]); a database
-    /// from before encryption is adopted, sealed in place under the passphrase given
-    /// (ADR-0004); anything else at the path is [`Error::NotAStore`]. The decrypted
+    /// from before encryption is adopted, sealed in place under the passphrase given;
+    /// anything else at the path is [`Error::NotAStore`]. The decrypted
     /// database lives only in memory: every save re-seals the whole file.
     pub fn open(path: impl AsRef<Path>, passphrase: &str) -> Result<Store> {
         let path = path.as_ref();
+        let lock = acquire_store_lock(path)?;
         let file = match std::fs::read(path) {
             Ok(bytes) if !bytes.is_empty() => Some(bytes),
             // Absent or empty: the sealed store is created here, under this passphrase.
@@ -125,7 +164,7 @@ impl Store {
         let mut conn = Connection::open_in_memory()?;
         // What the passphrase is for: unsealing a store that already is one, or sealing one
         // that is being created (or adopted) — never both on the same file.
-        let (sealed, fresh) = match file {
+        let (sealed, fresh, adopted) = match file {
             Some(bytes) if seal::is_sealed(&bytes) => {
                 let (sealed, db) = match seal::unseal(passphrase, &bytes) {
                     Ok(sealed) => sealed,
@@ -133,19 +172,32 @@ impl Store {
                     Err(seal::Refusal::NotASeal) => return Err(Error::NotAStore),
                 };
                 conn.deserialize_read_exact(MAIN_DB, &db[..], db.len(), false)?;
-                (sealed, false)
+                (sealed, false, false)
             }
-            // A store from before encryption (ADR-0004): adopted — the database reads as
+            // A store from before encryption: adopted — the database reads as
             // it lies, and the passphrase chosen seals it in place before anything else.
             Some(bytes) if bytes.starts_with(seal::SQLITE_MAGIC) => {
                 conn.deserialize_read_exact(MAIN_DB, &bytes[..], bytes.len(), false)?;
-                (seal::seal_for(passphrase), true)
+                (seal::seal_for(passphrase), true, true)
             }
             Some(_) => return Err(Error::NotAStore),
-            None => (seal::seal_for(passphrase), true),
+            None => (seal::seal_for(passphrase), true, false),
         };
         conn.execute_batch(SCHEMA)?;
-        let store = Store { conn, path: Some(path.to_owned()), seal: Some(sealed) };
+        if adopted {
+            conn.execute(
+                "INSERT INTO notes_fts (note_id, title, tags, body) \
+                 SELECT id, title, tags, source FROM notes \
+                 WHERE id NOT IN (SELECT note_id FROM notes_fts)",
+                [],
+            )?;
+        }
+        let store = Store {
+            conn,
+            path: Some(path.to_owned()),
+            seal: Some(sealed),
+            _lock: Some(lock),
+        };
         if fresh {
             store.persist()?;
         }
@@ -158,10 +210,10 @@ impl Store {
     pub fn ephemeral() -> Result<Store> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Store { conn, path: None, seal: None })
+        Ok(Store { conn, path: None, seal: None, _lock: None })
     }
 
-    /// Whether the store at `path` is sealed (ADR-0004) — the launch's one question before
+    /// Whether the store at `path` is sealed — the launch's one question before
     /// it prompts: a sealed store unlocks, anything else chooses a passphrase. An absent
     /// file chooses one too.
     pub fn sealed(path: impl AsRef<Path>) -> bool {
@@ -174,43 +226,46 @@ impl Store {
     /// Saves a new Note whose source is `source` (frontmatter + body, verbatim) and returns
     /// its id. The display title derives from the source; `tags` index from frontmatter;
     /// `now` is the clock (unix seconds) both timestamps take. The whole file is re-sealed
-    /// at rest on the way out (ADR-0004).
+    /// at rest on the way out.
     pub fn save_note(&self, source: &str, now: f64) -> Result<NoteId> {
         let title = note::derive_title(source);
         let tags = note::frontmatter_tags(source).join(" ");
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO notes (source, title, tags, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
             params![source, title, tags, now],
         )?;
-        let id = self.conn.last_insert_rowid();
-        self.index(id, source, &title, &tags)?;
+        let id = tx.last_insert_rowid();
+        index_in(&tx, id, source, &title, &tags)?;
+        tx.commit()?;
         self.persist()?;
         Ok(id)
     }
 
     /// Overwrites a saved Note (autosave's update path, `Ctrl+S` included): raw source verbatim,
     /// derived columns and the FTS mirror recomputed, `updated_at` moved to `now` — and the
-    /// whole file re-sealed at rest on the way out (ADR-0004).
+    /// whole file re-sealed at rest on the way out.
     pub fn update_note(&self, id: NoteId, source: &str, now: f64) -> Result<()> {
         let title = note::derive_title(source);
         let tags = note::frontmatter_tags(source).join(" ");
-        let changed = self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute(
             "UPDATE notes SET source = ?2, title = ?3, tags = ?4, updated_at = ?5 WHERE id = ?1",
             params![id, source, title, tags, now],
         )?;
         if changed == 0 {
             return Err(rusqlite::Error::QueryReturnedNoRows.into());
         }
-        self.conn.execute("DELETE FROM notes_fts WHERE note_id = ?1", [id])?;
-        self.index(id, source, &title, &tags)?;
+        tx.execute("DELETE FROM notes_fts WHERE note_id = ?1", [id])?;
+        index_in(&tx, id, source, &title, &tags)?;
+        tx.commit()?;
         self.persist()?;
         Ok(())
     }
 
-    /// Deletes the Note `id` — the store's one destructive verb (ADR-0006): the note's row
-    /// and its FTS mirror leave together in one transaction, and the whole file re-seals at
-    /// rest on the way out (ADR-0004). Returns whether anything was removed: a note the
-    /// store does not hold is a clean no-op, the store exactly what it was.
+    /// Deletes the Note `id`: the note's row and its FTS mirror leave together in one
+    /// transaction, and the whole file re-seals at rest on the way out. Returns whether
+    /// anything was removed: a note the store does not hold is a clean no-op.
     pub fn delete_note(&self, id: NoteId) -> Result<bool> {
         let tx = self.conn.unchecked_transaction()?;
         if tx.execute("DELETE FROM notes WHERE id = ?1", [id])? == 0 {
@@ -236,6 +291,161 @@ impl Store {
         Ok(self
             .conn
             .query_row("SELECT COUNT(*) FROM notes", [], |row| row.get::<_, i64>(0))? as u64)
+    }
+
+    /// Saves a binary asset (image) inside the sealed SQLite database, deduplicated by content
+    /// hash, re-sealing the store atomically when new, and returns its asset id (`<hash>.<ext>`).
+    pub fn save_asset(&self, mime: &str, ext: &str, bytes: &[u8], now: f64) -> Result<String> {
+        let id = asset_id(bytes, ext);
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO assets (id, mime, bytes, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, mime, bytes, now],
+        )?;
+        if changed > 0 {
+            self.persist()?;
+        }
+        Ok(id)
+    }
+
+    /// Loads a binary asset by id from the sealed store.
+    pub fn load_asset(&self, id: &str) -> Result<Option<Asset>> {
+        let asset = self
+            .conn
+            .query_row(
+                "SELECT id, mime, bytes FROM assets WHERE id = ?1",
+                params![id],
+                |row| Ok(Asset { id: row.get(0)?, mime: row.get(1)?, bytes: row.get(2)? }),
+            )
+            .optional()?;
+        Ok(asset)
+    }
+
+    /// Lists all stored asset ids in insertion order.
+    pub fn list_asset_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM assets ORDER BY created_at ASC, id ASC")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Removes stored assets no longer referenced by any note's `tabula-asset://` URI,
+    /// vacuums the in-memory database, and re-seals the store if anything was pruned.
+    pub fn gc_assets(&self) -> Result<usize> {
+        let asset_ids = self.list_asset_ids()?;
+        if asset_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut referenced = HashSet::new();
+        let mut stmt = self.conn.prepare("SELECT source FROM notes")?;
+        let sources = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for source in sources {
+            let source = source?;
+            collect_referenced_asset_ids(&source, &mut referenced);
+        }
+        let orphans: Vec<String> = asset_ids
+            .into_iter()
+            .filter(|id| !referenced.contains(id))
+            .collect();
+        if orphans.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        for id in &orphans {
+            tx.execute("DELETE FROM assets WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        self.conn.execute_batch("VACUUM;")?;
+        self.persist()?;
+        Ok(orphans.len())
+    }
+
+    /// Re-seals the store on disk under `new_passphrase` with a fresh salt and nonce.
+    /// The old key is zeroized when replaced, only after the new sealed file is written.
+    pub fn rekey(&mut self, new_passphrase: &str) -> Result<()> {
+        let Some(path) = self.path.as_deref() else {
+            return Err(Error::NoFile);
+        };
+        let new_seal = seal::seal_for(new_passphrase);
+        let data = self.conn.serialize(MAIN_DB)?;
+        let bytes = seal::seal(&new_seal, &data);
+        crate::file_mode::save_bytes(path, &bytes)?;
+        self.seal = Some(new_seal);
+        Ok(())
+    }
+
+    /// Exports every note as a verbatim `.md` file into `dir` (deduplicating colliding titles)
+    /// and writes any stored assets into `dir/assets/`.
+    pub fn export_all_to_dir(&self, dir: &Path) -> Result<usize> {
+        std::fs::create_dir_all(dir)?;
+        let mut stmt = self.conn.prepare("SELECT source FROM notes ORDER BY id ASC")?;
+        let sources = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut used_names = HashSet::new();
+        let mut count = 0usize;
+        for source in sources {
+            let source = source?;
+            let base_name = crate::export::file_name(&source);
+            let name = unique_markdown_name(&base_name, &mut used_names);
+            crate::file_mode::save_source(&dir.join(name), &source)?;
+            count += 1;
+        }
+        let mut asset_stmt = self.conn.prepare("SELECT id, bytes FROM assets ORDER BY created_at ASC, id ASC")?;
+        let asset_rows = asset_stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut assets_dir_created = false;
+        for row in asset_rows {
+            let (id, bytes) = row?;
+            if !assets_dir_created {
+                std::fs::create_dir_all(dir.join("assets"))?;
+                assets_dir_created = true;
+            }
+            crate::file_mode::save_bytes(&dir.join("assets").join(id), &bytes)?;
+        }
+        Ok(count)
+    }
+
+    /// Imports `.md` files (expanding any directory entries non-recursively) into the store
+    /// inside a single transaction and re-seals once at the end.
+    pub fn import_markdown_paths(&self, paths: &[PathBuf], now: f64) -> Result<usize> {
+        let mut md_files = Vec::new();
+        for p in paths {
+            if p.is_dir() {
+                let mut dir_files = Vec::new();
+                for entry in std::fs::read_dir(p)? {
+                    let entry = entry?;
+                    let ep = entry.path();
+                    if ep.is_file()
+                        && ep.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                    {
+                        dir_files.push(ep);
+                    }
+                }
+                dir_files.sort();
+                md_files.extend(dir_files);
+            } else if p.is_file() {
+                md_files.push(p.clone());
+            }
+        }
+        if md_files.is_empty() {
+            return Ok(0);
+        }
+        let mut sources = Vec::with_capacity(md_files.len());
+        for path in &md_files {
+            sources.push(crate::file_mode::read_source(path)?);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        for source in &sources {
+            let title = note::derive_title(source);
+            let tags = note::frontmatter_tags(source).join(" ");
+            tx.execute(
+                "INSERT INTO notes (source, title, tags, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+                params![source, title, tags, now],
+            )?;
+            let id = tx.last_insert_rowid();
+            index_in(&tx, id, source, &title, &tags)?;
+        }
+        tx.commit()?;
+        self.persist()?;
+        Ok(sources.len())
     }
 
     /// Fuzzy search over every Note: title, body and tags through FTS5, every term a prefix,
@@ -283,9 +493,8 @@ impl Store {
         self.path.as_deref()
     }
 
-    /// A complete backup of the store (spec, Backup): the database's own serialized image,
-    /// sealed exactly as the live file is (ADR-0004 — a snapshot is one copyable file,
-    /// unreadable without the passphrase), written as one new timestamped file in the
+    /// A complete backup of the store: the database's own serialized image,
+    /// sealed exactly as the live file is, written as one new timestamped file in the
     /// `backups` directory beside the live database, and the snapshot's path returned.
     /// `now` (unix seconds) is the clock the snapshot's name carries, to the millisecond,
     /// so snapshots taken moments apart are their own files. The snapshot is itself a
@@ -302,16 +511,32 @@ impl Store {
         std::fs::create_dir_all(&dir)?;
         let stem = file.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("notes");
         let snapshot = dir.join(format!("{stem}-backup-{}.db", (now * 1000.0) as i64));
-        if snapshot.exists() {
-            return Err(Error::ExistingSnapshot);
-        }
+        let mut out = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&snapshot)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(Error::ExistingSnapshot);
+            }
+            Err(e) => return Err(e.into()),
+        };
         let data = self.conn.serialize(MAIN_DB)?;
-        std::fs::write(&snapshot, seal::seal(sealed, &data))?;
+        let bytes = seal::seal(sealed, &data);
+        let write_res = (|| -> std::io::Result<()> {
+            std::io::Write::write_all(&mut out, &bytes)?;
+            out.sync_all()
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&snapshot);
+            return Err(e.into());
+        }
         Ok(snapshot)
     }
 
     /// Whether the database passes SQLite's own `PRAGMA integrity_check` — the validity proof
-    /// a backup snapshot carries when it opens back up as a store (ticket 14).
+    /// a backup snapshot carries when it opens back up as a store.
     pub fn integrity_ok(&self) -> Result<bool> {
         let report: String = self
             .conn
@@ -319,7 +544,7 @@ impl Store {
         Ok(report == "ok")
     }
 
-    /// Seals the whole database and atomically replaces the file at rest (ADR-0004): the
+    /// Seals the whole database and atomically replaces the file at rest: the
     /// decrypted database lives only in this connection, so every save re-seals it — a
     /// fresh nonce every write — through a sibling temp file renamed over, so a store is
     /// never left half-written. An in-memory store has nothing to seal and writes nothing.
@@ -329,12 +554,7 @@ impl Store {
         };
         let data = self.conn.serialize(MAIN_DB)?;
         let bytes = seal::seal(sealed, &data);
-        let tmp = path.with_file_name(format!(
-            "{}.sealing",
-            path.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, path)?;
+        crate::file_mode::save_bytes(path, &bytes)?;
         Ok(())
     }
 
@@ -377,16 +597,84 @@ impl Store {
         hits.truncate(limit);
         Ok(hits)
     }
+}
 
-    /// Mirrors one Note into the FTS table. The `body` column carries the whole raw source, so
-    /// any text a Note holds — other frontmatter keys included — is findable, not just the
-    /// three indexed columns.
-    fn index(&self, id: NoteId, source: &str, title: &str, tags: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO notes_fts (note_id, title, tags, body) VALUES (?1, ?2, ?3, ?4)",
-            params![id, title, tags, source],
-        )?;
-        Ok(())
+/// Mirrors one Note into the FTS table. The `body` column carries the whole raw source, so
+/// any text a Note holds — other frontmatter keys included — is findable, not just the
+/// three indexed columns.
+fn index_in(conn: &Connection, id: NoteId, source: &str, title: &str, tags: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO notes_fts (note_id, title, tags, body) VALUES (?1, ?2, ?3, ?4)",
+        params![id, title, tags, source],
+    )?;
+    Ok(())
+}
+
+fn acquire_store_lock(path: &Path) -> Result<std::fs::File> {
+    let normalized = if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(canon) = std::fs::canonicalize(parent) {
+            match path.file_name() {
+                Some(name) => canon.join(name),
+                None => canon,
+            }
+        } else if path.is_relative() {
+            std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        }
+    } else if path.is_relative() {
+        std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(normalized.as_os_str().as_encoded_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    let lock_path = std::env::temp_dir().join(format!("tabula-store-{hex}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Error::Locked),
+        Err(TryLockError::Error(e)) => Err(Error::Io(e)),
+    }
+}
+
+fn collect_referenced_asset_ids(source: &str, out: &mut HashSet<String>) {
+    let mut rest = source;
+    while let Some(pos) = rest.find(ASSET_URI_PREFIX) {
+        let after = &rest[pos + ASSET_URI_PREFIX.len()..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>' | ']'))
+            .unwrap_or(after.len());
+        if end > 0 {
+            out.insert(after[..end].to_owned());
+        }
+        rest = &after[end..];
+    }
+}
+
+fn unique_markdown_name(base_name: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base_name.to_ascii_lowercase()) {
+        return base_name.to_owned();
+    }
+    let stem = base_name.strip_suffix(".md").unwrap_or(base_name);
+    let mut idx = 2usize;
+    loop {
+        let candidate = format!("{stem}-{idx}.md");
+        if used.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+        idx += 1;
     }
 }
 
@@ -417,7 +705,7 @@ fn listed_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<ListedNote> {
 const BACKUPS_DIR: &str = "backups";
 
 /// The v1 schema: raw source plus the derived columns that index it, and the FTS5 mirror every
-/// search reads. Encryption seals the whole file (ADR-0004), so nothing here anticipates it.
+/// search reads. Encryption seals the whole file.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS notes (
     id INTEGER PRIMARY KEY,
@@ -428,4 +716,10 @@ CREATE TABLE IF NOT EXISTS notes (
     updated_at REAL NOT NULL
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(title, tags, body, note_id UNINDEXED);
+CREATE TABLE IF NOT EXISTS assets (
+    id TEXT PRIMARY KEY,
+    mime TEXT NOT NULL,
+    bytes BLOB NOT NULL,
+    created_at REAL NOT NULL
+);
 ";

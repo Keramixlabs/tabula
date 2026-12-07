@@ -1,6 +1,6 @@
 # tabula
 
-A keyboard-first, focus-mode note taker built with Rune: quick capture, one SQLite file, no dangling files.
+A keyboard-first, focus-mode note taker built with GPUI: quick capture, one SQLite file, no dangling files.
 
 ## Language
 
@@ -57,5 +57,5 @@ The browsable list of every note — recent first, fuzzy-filterable — the Pale
 _Avoid_: library, archive
 
 **Sealed store**:
-The note database at rest — encrypted whole under the passphrase, unlocked once per launch (ADR-0004). No readable byte of any note is ever on disk.
+The note database at rest — encrypted whole under the passphrase, unlocked once per launch. No readable byte of any note is ever on disk.
 _Avoid_: encrypted database, vault, keychain

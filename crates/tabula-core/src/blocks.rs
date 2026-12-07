@@ -1,7 +1,7 @@
-//! The block model behind inline render (ADR-0002): a Note's source split into top-level
+//! The block model behind inline render: a Note's source split into top-level
 //! blocks. Every block carries its raw content lines and the separator that follows them, and
 //! nothing is rewritten on the way — [`merge_blocks`] reassembles the source byte for byte, so
-//! the store's "raw source verbatim" promise (ADR-0001) holds through every split and merge.
+//! the store's "raw source verbatim" promise holds through every split and merge.
 //!
 //! Blocks split at blank lines outside fenced code: a paragraph, list, GFM table, quote, rule
 //! or fence runs as one block, and a fence swallows the blank lines inside it. The optional
@@ -70,20 +70,71 @@ pub struct Heading {
 pub fn heading(content: &str) -> Option<Heading> {
     let first = content.lines().next()?;
     let indent = first.len() - first.trim_start_matches(' ').len();
-    if indent > 3 {
-        return None;
+    if indent <= 3 {
+        let marked = &first[indent..];
+        let marks = marked.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&marks) {
+            let rest = &marked[marks..];
+            if rest.is_empty() || rest.starts_with([' ', '\t']) {
+                let text = strip_closing(rest.trim());
+                return Some(Heading { level: marks as u8, text: text.to_owned() });
+            }
+        }
     }
-    let marked = &first[indent..];
-    let marks = marked.bytes().take_while(|&b| b == b'#').count();
-    if marks == 0 || marks > 6 {
-        return None;
+
+    // Setext heading: 2+ lines, first line is not frontmatter, a fence opener, a quote, or a
+    // list item, and the last line is a non-empty run of `=` (level 1) or `-` (level 2) after
+    // up to 3 spaces.
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.len() >= 2 && is_setext_paragraph_start(first) && opens_fence(first).is_none() {
+        let Some(&last) = lines.last() else {
+            return None;
+        };
+        let last_indent = last.len() - last.trim_start_matches(' ').len();
+        if last_indent <= 3 {
+            let underline = last[last_indent..].trim_end();
+            let level = if !underline.is_empty() && underline.bytes().all(|b| b == b'=') {
+                Some(1)
+            } else if !underline.is_empty() && underline.bytes().all(|b| b == b'-') {
+                Some(2)
+            } else {
+                None
+            };
+            if let Some(level) = level {
+                let text: Vec<&str> = lines[..lines.len() - 1]
+                    .iter()
+                    .map(|l| l.trim())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if !text.is_empty() {
+                    return Some(Heading { level, text: text.join(" ") });
+                }
+            }
+        }
     }
-    let rest = &marked[marks..];
-    if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
-        return None;
+    None
+}
+
+/// Whether `first` can open a Setext heading paragraph rather than another block construct
+/// (thematic break / frontmatter delimiter, blockquote, or list item).
+fn is_setext_paragraph_start(first: &str) -> bool {
+    let trimmed = first.trim_start();
+    if trimmed == "---"
+        || trimmed.starts_with('>')
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+    {
+        return false;
     }
-    let text = strip_closing(rest.trim());
-    Some(Heading { level: marks as u8, text: text.to_owned() })
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 {
+        let rest = &trimmed[digits..];
+        if rest.starts_with(". ") || rest.starts_with(") ") {
+            return false;
+        }
+    }
+    true
 }
 
 /// The open note's headings, as the Outline pane lists them: one per block that opens with
@@ -117,7 +168,7 @@ fn strip_closing(text: &str) -> &str {
 /// editor's Enter keeps breaking lines while it does (the fence is still taking code).
 pub fn ends_in_open_fence(source: &str) -> bool {
     let mut fence: Option<(u8, usize)> = None;
-    for_each_line(source, &mut |_, line| match fence {
+    for_each_line(source, |_, line| match fence {
         Some((ch, len)) => {
             if closes_fence(line, ch, len) {
                 fence = None;
@@ -138,7 +189,7 @@ fn split_body(body: &str) -> Vec<Block> {
     let mut closed_at: Option<usize> = None;
     let mut fence: Option<(u8, usize)> = None;
 
-    for_each_line(body, &mut |at, line| {
+    for_each_line(body, |at, line| {
         if let Some((ch, len)) = fence {
             // Inside a fence every line is code, blank ones included.
             content_through = at + line.len();
@@ -183,7 +234,7 @@ fn split_body(body: &str) -> Vec<Block> {
 /// newline not): where a block's content ends when nothing interrupts it.
 fn content_end(s: &str) -> usize {
     let mut end = 0;
-    for_each_line(s, &mut |at, line| {
+    for_each_line(s, |at, line| {
         if !line.trim().is_empty() {
             end = at + line.len();
         }
@@ -193,7 +244,7 @@ fn content_end(s: &str) -> usize {
 
 /// Calls `f(at, line)` for every line of `s` — `at` its byte offset, `line` the line without
 /// its newline. A trailing newline ends the last line; there is no empty line after it.
-fn for_each_line(s: &str, f: &mut dyn FnMut(usize, &str)) {
+fn for_each_line(s: &str, mut f: impl FnMut(usize, &str)) {
     let mut at = 0;
     while at < s.len() {
         let line_end = s[at..].find('\n').map_or(s.len(), |i| at + i);
@@ -202,9 +253,10 @@ fn for_each_line(s: &str, f: &mut dyn FnMut(usize, &str)) {
     }
 }
 
-/// The fence a line opens, as (marker, markers): up to three spaces of indent, then three or
-/// more backticks or tildes — a backtick fence's info string holding a backtick opens nothing.
-fn opens_fence(line: &str) -> Option<(u8, usize)> {
+/// The fence a line opens, as `(marker, markers, info)`: up to three spaces of indent,
+/// then three or more backticks or tildes, followed by the trimmed info string — a backtick
+/// fence's info string holding a backtick opens nothing.
+pub fn fence_opener(line: &str) -> Option<(u8, usize, &str)> {
     let indent = line.len() - line.trim_start_matches(' ').len();
     if indent > 3 {
         return None;
@@ -218,12 +270,12 @@ fn opens_fence(line: &str) -> Option<(u8, usize)> {
     if run < 3 || (first == b'`' && t[run..].contains('`')) {
         return None;
     }
-    Some((first, run))
+    Some((first, run, t[run..].trim()))
 }
 
 /// Whether a line closes the fence `(marker, markers)`: up to three spaces of indent, that many
 /// or more of the same marker, and nothing but space after.
-fn closes_fence(line: &str, marker: u8, markers: usize) -> bool {
+pub fn fence_closer(line: &str, marker: u8, markers: usize) -> bool {
     let indent = line.len() - line.trim_start_matches(' ').len();
     if indent > 3 {
         return false;
@@ -231,4 +283,12 @@ fn closes_fence(line: &str, marker: u8, markers: usize) -> bool {
     let t = line[indent..].trim_end();
     let b = t.as_bytes();
     b.len() >= markers && b.iter().all(|&x| x == marker)
+}
+
+fn opens_fence(line: &str) -> Option<(u8, usize)> {
+    fence_opener(line).map(|(marker, run, _)| (marker, run))
+}
+
+fn closes_fence(line: &str, marker: u8, markers: usize) -> bool {
+    fence_closer(line, marker, markers)
 }

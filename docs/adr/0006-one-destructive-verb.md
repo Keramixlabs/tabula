@@ -1,3 +1,0 @@
-# 0006 — One destructive verb: delete
-
-ADR-0001 kept a single store with no deletion path, and v1 shipped that way. That pairing stopped holding when the store became sealed (ADR-0004): "no readable byte on disk" plus "nothing is ever deleted" means an unwanted note stays encrypted in the file forever, and the user's only recourse is destroying the whole store. v2 gains exactly one destructive verb — **delete**, reachable from the Palette — and nothing else: no archive, no trash, no retention policy, no automatic expiry. Deletion is always explicit, and this supersedes ADR-0001's no-deletion-path line while leaving its single-store decision intact.

@@ -1,4 +1,4 @@
-//! Exports (ticket 12, ticket 13; ADR-0003) — the note leaving the app by the user's hand.
+//! Exports — writing a note out as Markdown or PDF.
 //! Markdown export is the Note's stored source itself, reassembled verbatim — frontmatter
 //! block and body, byte for byte — written wherever the save dialog names. PDF export is
 //! [`crate::pdf`]'s: the source converts to Typst and compiles to a PDF with selectable text
@@ -19,7 +19,7 @@ pub fn file_name(source: &str) -> String {
     file_name_with_ext(source, "md")
 }
 
-/// A Note's PDF export's default file name (ticket 13): the same title, the same slug, with
+/// A Note's PDF export's default file name: the same title, the same slug, with
 /// `.pdf` on the end — the two exports of one chord name the note the same way, only the
 /// suffix differs.
 pub fn pdf_file_name(source: &str) -> String {
@@ -64,7 +64,7 @@ pub fn save(path: &Path, source: &str) -> io::Result<()> {
     file_mode::save_source(path, source)
 }
 
-/// Writes a compiled PDF export's bytes to `path`, atomically (ticket 13) — the same
+/// Writes a compiled PDF export's bytes to `path`, atomically — the same
 /// sibling-temp-then-rename as every export and save, so a reader never opens a half-written
 /// PDF and a failed write leaves the old file whole.
 pub fn save_pdf(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -76,7 +76,7 @@ mod tests {
     use super::*;
 
     /// The default file name derives from the title, slugified: markdown markers, spacing and
-    /// punctuation collapse, case lowers, and the `.md` lands on the end (ticket 12's second
+    /// punctuation collapse, case lowers, and the `.md` lands on the end.
     /// box).
     #[test]
     fn the_default_file_name_slugifies_the_title() {
@@ -111,7 +111,7 @@ mod tests {
         assert_eq!(file_name("# François du Bois"), "françois-du-bois.md");
     }
 
-    /// The PDF export's default file name (ticket 13) is the same title, the same slug,
+    /// The PDF export's default file name is the same title, the same slug,
     /// with `.pdf` on the end — the two exports of one chord name the note identically.
     #[test]
     fn the_pdf_file_name_is_the_same_slug_with_pdf_on_the_end() {
@@ -121,7 +121,7 @@ mod tests {
     }
 
     /// The export writes the stored source byte for byte — frontmatter, body, trailing
-    /// newline and all — and a failed write leaves whatever the path held whole (ticket 12's
+    /// newline and all — and a failed write leaves whatever the path held whole.
     /// first and fourth boxes, the pure half).
     #[test]
     fn the_export_writes_the_source_byte_for_byte() {

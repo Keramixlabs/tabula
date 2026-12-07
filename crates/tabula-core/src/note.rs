@@ -1,5 +1,5 @@
 //! One Note's source text: the YAML frontmatter block plus the markdown body, kept verbatim
-//! wherever it travels (GLOSSARY: Note; ADR-0001's "raw source"). `title` and `tags` are the
+//! wherever it travels. `title` and `tags` are the
 //! only keys the app reads — for indexing — and every other frontmatter key is the user's
 //! property, round-tripping untouched because the store keeps raw source (spec,
 //! "Frontmatter").
@@ -31,23 +31,26 @@ pub fn split_source(source: &str) -> Source<'_> {
     let stripped = source.strip_prefix('\u{feff}').unwrap_or(source);
     let bom = source.len() - stripped.len();
     let Some(raw) = frontmatter_raw(stripped) else {
-        return Source { frontmatter: None, body: &source[bom..] };
+        return Source { frontmatter: None, body: source };
     };
     // The block comrak parsed is the source's own prefix; fall back to treating the whole
     // source as body if that ever fails to hold.
     let split = stripped
         .get(..raw.len())
         .filter(|block| *block == raw.as_str())
-        .map(|_| (bom, bom + raw.len()));
+        .map(|_| bom + raw.len());
     match split {
-        Some((start, end)) => Source { frontmatter: Some(&source[start..end]), body: &source[end..] },
-        None => Source { frontmatter: None, body: &source[bom..] },
+        Some(end) => Source { frontmatter: Some(&source[..end]), body: &source[end..] },
+        None => Source { frontmatter: None, body: source },
     }
 }
 
 /// The frontmatter block comrak parsed out of `source`, verbatim with its delimiters, or
 /// `None` when the source opens with no frontmatter.
 fn frontmatter_raw(source: &str) -> Option<String> {
+    if !source.starts_with(FRONTMATTER_DELIMITER) {
+        return None;
+    }
     let mut options = Options::default();
     options.extension.front_matter_delimiter = Some(FRONTMATTER_DELIMITER.to_owned());
     let arena = Arena::new();
@@ -127,10 +130,13 @@ pub fn relative_date(age_seconds: f64) -> String {
 }
 
 /// A Note's edited date as the absolute short form the All Notes table's wide rows carry
-/// (ticket 09): `12 Mar`, the day and the month in UTC, whichever year it was — the date that
+/// Short date formatting: `12 Mar`, the day and the month in UTC, whichever year it was.
 /// does not drift as the clock runs, where [`relative_date`] is the narrow window's form.
 pub fn short_date(unix_seconds: f64) -> String {
-    let days = (unix_seconds / 86_400.0).floor() as i64;
+    if !unix_seconds.is_finite() {
+        return String::new();
+    }
+    let days = (unix_seconds / 86_400.0).floor().clamp(-700_000.0, 700_000.0) as i64;
     let [_, month, day] = civil_from_days(days);
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -160,8 +166,13 @@ fn indexed_keys(raw: &str) -> (Option<String>, Vec<String>) {
     let mut title = None;
     let mut tags = Vec::new();
     let mut in_tags = false;
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     for line in raw.lines() {
         let trimmed = line.trim();
+        if trimmed == FRONTMATTER_DELIMITER {
+            in_tags = false;
+            continue;
+        }
         // A list item may itself hold a colon; only a bare `key:` line starts a key.
         let key_line = trimmed.split_once(':').filter(|(key, _)| !key.starts_with('-'));
         if let Some((key, value)) = key_line {
@@ -173,7 +184,7 @@ fn indexed_keys(raw: &str) -> (Option<String>, Vec<String>) {
                 }
                 "tags" => {
                     tags = inline_list(value);
-                    in_tags = true;
+                    in_tags = value.is_empty();
                 }
                 _ => in_tags = false,
             }
@@ -223,5 +234,22 @@ mod tests {
         assert_eq!(short_date(951_782_400.0), "29 Feb", "the year 2000's leap day");
         assert_eq!(short_date(1_741_737_600.0), "12 Mar");
         assert_eq!(short_date(1_741_737_600.0 + 86_399.0), "12 Mar", "a day's last second is still that day");
+        assert_eq!(short_date(f64::NAN), "");
+        assert_eq!(short_date(f64::INFINITY), "");
+    }
+
+    #[test]
+    fn split_source_preserves_leading_bom_verbatim() {
+        let plain = "\u{feff}# title\n\nbody\n";
+        let s = split_source(plain);
+        assert_eq!(s.frontmatter, None);
+        assert_eq!(s.body, plain);
+
+        let with_fm = "\u{feff}---\ntitle: bom\ntags: [a, b]\n---\n\nbody\n";
+        let s = split_source(with_fm);
+        assert_eq!(s.frontmatter, Some("\u{feff}---\ntitle: bom\ntags: [a, b]\n---\n\n"));
+        assert_eq!(s.body, "body\n");
+        assert_eq!(derive_title(with_fm), "bom");
+        assert_eq!(frontmatter_tags(with_fm), ["a", "b"]);
     }
 }

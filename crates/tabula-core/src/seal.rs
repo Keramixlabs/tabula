@@ -1,4 +1,4 @@
-//! The store's seal (ADR-0004): one passphrase — no YubiKey — stretched by Argon2id,
+//! The store's seal: one passphrase stretched by Argon2id,
 //! sealing the whole database file under XChaCha20-Poly1305. The file at rest is a small
 //! header — magic, salt, the Argon2id parameters, a fresh nonce per write — and the
 //! database's ciphertext; the decrypted database lives only in memory, so no plaintext
@@ -19,17 +19,23 @@ const SALT_LEN: usize = 16;
 
 /// The Argon2id parameters a fresh seal stretches its passphrase with, chosen per OWASP:
 /// 19 MiB of memory, two passes, one lane. They are recorded in the sealed file's header,
-/// so they can strengthen later without a new format (ADR-0004).
+/// so they can strengthen later without a new format.
 const ARGON2_M_KIB: u32 = 19_456;
 const ARGON2_T: u32 = 2;
 const ARGON2_P: u32 = 1;
+
+/// Upper bounds on Argon2id header parameters accepted during [`unseal`], preventing a
+/// corrupted or hostile header from triggering multi-gigabyte allocations or long hangs.
+const MAX_ARGON2_M_KIB: u32 = 1_048_576; // 1 GiB
+const MAX_ARGON2_T: u32 = 64;
+const MAX_ARGON2_P: u32 = 16;
 
 /// The sealed file's header, in bytes: the magic, the salt, the three Argon2id
 /// parameters, and the nonce the ciphertext under them was sealed with.
 const HEADER_LEN: usize = MAGIC.len() + SALT_LEN + 3 * 4 + 24;
 
 /// The SQLite database's own magic — a store from before encryption starts with it
-/// (ADR-0004: such a store is adopted, sealed in place under the chosen passphrase).
+/// Whether the bytes at rest are an unsealed SQLite database file.
 pub(crate) const SQLITE_MAGIC: &[u8] = b"SQLite format 3\x00";
 
 /// Why unsealing refused: the passphrase does not open these bytes, or they are not a
@@ -51,6 +57,16 @@ pub(crate) struct Sealed {
     m_kib: u32,
     t: u32,
     p: u32,
+}
+
+impl Drop for Sealed {
+    fn drop(&mut self) {
+        for byte in &mut self.key {
+            // Volatile write + fence prevents the compiler from eliding the zeroization.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// A fresh seal for `passphrase`: a new random salt, the chosen parameters, the key they
@@ -81,7 +97,7 @@ pub(crate) fn seal(sealed: &Sealed, db: &[u8]) -> Vec<u8> {
 
 /// Unseals the store file `file` under `passphrase`: the seal it was sealed with — so the
 /// session's saves re-seal under the same salt and parameters — and the database's bytes.
-/// Authentication failure is the wrong-passphrase refusal (ADR-0004: a corrupt file and a
+/// Authentication failure is the wrong-passphrase refusal: a corrupt file and a
 /// wrong passphrase are the same clean "will not open").
 pub(crate) fn unseal(passphrase: &str, file: &[u8]) -> Result<(Sealed, Vec<u8>), Refusal> {
     if file.len() < HEADER_LEN || &file[..MAGIC.len()] != MAGIC {
@@ -96,6 +112,9 @@ pub(crate) fn unseal(passphrase: &str, file: &[u8]) -> Result<(Sealed, Vec<u8>),
     let p = u32::from_le_bytes(
         at(MAGIC.len() + SALT_LEN + 8, 4).try_into().expect("4 bytes"),
     );
+    if m_kib > MAX_ARGON2_M_KIB || t > MAX_ARGON2_T || p > MAX_ARGON2_P {
+        return Err(Refusal::NotASeal);
+    }
     let nonce = at(MAGIC.len() + SALT_LEN + 12, 24);
     let key = stretch(passphrase, &salt, m_kib, t, p)?;
     let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&key));
@@ -105,7 +124,7 @@ pub(crate) fn unseal(passphrase: &str, file: &[u8]) -> Result<(Sealed, Vec<u8>),
     Ok((Sealed { key, salt, m_kib, t, p }, db))
 }
 
-/// Whether the bytes at rest are a sealed store (ADR-0004) — the launch's one question
+/// Whether the bytes at rest are a sealed store — the launch's one question
 /// before it prompts: a sealed file unlocks, anything else chooses the passphrase.
 pub(crate) fn is_sealed(file: &[u8]) -> bool {
     file.starts_with(MAGIC)
@@ -119,6 +138,6 @@ fn stretch(passphrase: &str, salt: &[u8], m_kib: u32, t: u32, p: u32) -> Result<
     let mut key = [0u8; 32];
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(passphrase.as_bytes(), salt, &mut key)
-        .expect("the passphrase stretches under validated parameters");
+        .map_err(|_| Refusal::NotASeal)?;
     Ok(key)
 }

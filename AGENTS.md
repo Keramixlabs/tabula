@@ -1,4 +1,4 @@
-# note-taker-rune
+# tabula
 
 ## Agent skills
 
@@ -12,4 +12,4 @@ The five canonical triage roles, used as-is: `needs-triage`, `needs-info`, `read
 
 ### Domain docs
 
-Single-context: one root `GLOSSARY.md`, ADRs in `docs/adr/`. See `docs/agents/domain.md`.
+Single-context: one root `GLOSSARY.md` and docs under `docs/`. See `docs/agents/domain.md`.

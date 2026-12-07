@@ -1,20 +1,10 @@
-//! PDF export's engine (ticket 13; ADR-0003): the note's markdown converts to Typst source
-//! and Typst — embedded as a library, never a shell-out — compiles it to a PDF whose text
-//! is selectable and searchable (spec, "Export"; user story 26). After install the app has
-//! no external runtime dependencies: everything here runs in tabula's own process, over
-//! fonts handed in by the caller (the same embedded faces every surface renders with), so
-//! an export works on a machine with nothing else installed — the ADR's whole constraint.
+//! PDF export engine: converts a note's Markdown to Typst markup and compiles
+//! it in-process to a PDF whose text is selectable and searchable.
 //!
-//! The accepted drift from the in-app render is deliberate and documented
-//! (`docs/export-fidelity.md`, ADR-0003's accepted cost): the exported PDF is
-//! typographically its own thing — Typst's page, margins and construct styles — close to
-//! but never identical to the inline render on screen.
-//!
-//! Two halves, both pure library code (spec, "Testing Decisions"): [`typst_source`]
-//! turns a Note's source into Typst markup — headings, lists including task lists, GFM
-//! tables, fenced code, links, quotes and breaks all convert — and [`compile`] typesets
-//! that source through a one-file [`NoteWorld`] into PDF bytes.
+//! Self-contained: everything runs in `tabula`'s own process over bundled
+//! fonts and in-memory assets, with no external tools or host filesystem reads.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -38,6 +28,10 @@ use crate::note::{derive_title, split_source};
 /// it was handed), so this source alone is already honest Typst: a `.typ` file holding it
 /// compiles.
 pub fn typst_source(source: &str) -> String {
+    typst_source_with_assets(source, &HashMap::new())
+}
+
+fn typst_source_with_assets(source: &str, url_to_vpath: &HashMap<String, String>) -> String {
     let mut out = String::new();
     let title = derive_title(source);
     if !title.is_empty() {
@@ -48,7 +42,7 @@ pub fn typst_source(source: &str) -> String {
     let body = split_source(source).body;
     let arena = Arena::new();
     let root = comrak::parse_document(&arena, body, &parse_options());
-    write_blocks(root.children(), &mut out);
+    write_blocks(root.children(), url_to_vpath, &mut out);
     // The blocks each leave one blank line after them; the document ends where the note's
     // own last construct did.
     while out.ends_with('\n') {
@@ -66,6 +60,16 @@ pub fn typst_source(source: &str) -> String {
 /// selectable text in a tagged structure — a real document a reader can search and copy
 /// from, never an image of one.
 pub fn compile(source: &str, fonts: &[&'static [u8]]) -> Result<Vec<u8>, CompileError> {
+    compile_with_assets(source, fonts, &HashMap::new())
+}
+
+/// Compiles a Note's source into a PDF's bytes, serving in-memory image assets (`url -> bytes`)
+/// to Typst via [`NoteWorld::file`] without touching the host filesystem.
+pub fn compile_with_assets(
+    source: &str,
+    fonts: &[&'static [u8]],
+    assets: &HashMap<String, Vec<u8>>,
+) -> Result<Vec<u8>, CompileError> {
     let faces: Vec<Font> = fonts
         .iter()
         .filter_map(|bytes| Font::new(Bytes::new(*bytes), 0))
@@ -74,29 +78,40 @@ pub fn compile(source: &str, fonts: &[&'static [u8]]) -> Result<Vec<u8>, Compile
         return Err(CompileError("the export has no font to typeset with".to_owned()));
     }
 
-    // The PDF's two families, named by the faces themselves: the first face is the prose
-    // the note renders in, the first monospaced face the code — the same pairing the app's
-    // surfaces read, derived here so no name is hard-coded against the bytes handed in.
     let prose = faces[0].info().family.clone();
     let mono = faces
         .iter()
         .find(|font| font.info().flags.contains(FontFlags::MONOSPACE))
         .map_or_else(|| prose.clone(), |font| font.info().family.clone());
 
+    let mut url_to_vpath = HashMap::new();
+    let mut files = HashMap::new();
+    let mut sorted_assets: Vec<(&String, &Vec<u8>)> = assets.iter().collect();
+    sorted_assets.sort_by(|(a, _), (b, _)| a.cmp(b));
+    for (idx, (url, bytes)) in sorted_assets.into_iter().enumerate() {
+        let ext = url
+            .rsplit('.')
+            .next()
+            .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or("png")
+            .to_ascii_lowercase();
+        let vpath = format!("assets/asset_{idx}.{ext}");
+        url_to_vpath.insert(url.clone(), vpath.clone());
+        files.insert(vpath, Bytes::new(bytes.clone()));
+    }
+
     let mut markup = String::new();
     markup.push_str("#set text(font: ");
     typst_string(&prose, &mut markup);
     markup.push_str(")\n");
     if mono != prose {
-        // Typst styles raw text's family through a show rule on `raw` — `raw` itself takes
-        // no font parameter (typst-library, `text/raw.rs`).
         markup.push_str("#show raw: set text(font: ");
         typst_string(&mono, &mut markup);
         markup.push_str(")\n");
     }
-    markup.push_str(&typst_source(source));
+    markup.push_str(&typst_source_with_assets(source, &url_to_vpath));
 
-    let world = NoteWorld::new(&faces, markup);
+    let world = NoteWorld::new(&faces, markup, files);
     let compiled = typst::compile::<PagedDocument>(&world);
     let document = compiled
         .output
@@ -140,22 +155,24 @@ fn parse_options() -> ParseOptions<'static> {
     options.extension.tasklist = true;
     options.extension.strikethrough = true;
     options.extension.autolink = true;
+    options.extension.footnotes = true;
     options
 }
 
 /// The one file Typst typesets: the note's converted source, the fonts it renders with,
-/// and nothing else — no host file is ever read (ADR-0003's self-contained promise holds
-/// world-wide, not just at the compile call).
+/// and any in-memory image assets passed to `compile_with_assets` — no host file is ever
+/// read.
 struct NoteWorld {
     library: LazyHash<Library>,
     book: LazyHash<FontBook>,
     fonts: Vec<Font>,
     main: FileId,
     source: Source,
+    files: HashMap<String, Bytes>,
 }
 
 impl NoteWorld {
-    fn new(fonts: &[Font], markup: String) -> NoteWorld {
+    fn new(fonts: &[Font], markup: String, files: HashMap<String, Bytes>) -> NoteWorld {
         let vpath = VirtualPath::new("main.typ").expect("main.typ is a valid virtual path");
         let main = FileId::new(RootedPath::new(VirtualRoot::Project, vpath));
         NoteWorld {
@@ -164,6 +181,7 @@ impl NoteWorld {
             fonts: fonts.to_vec(),
             main,
             source: Source::new(main, markup),
+            files,
         }
     }
 }
@@ -189,9 +207,12 @@ impl World for NoteWorld {
         }
     }
 
-    fn file(&self, _: FileId) -> FileResult<Bytes> {
-        // The note's export never loads a file: no image, no include, no host font — the
-        // world's refusal keeps ADR-0003's promise at the edge Typst would cross it.
+    fn file(&self, id: FileId) -> FileResult<Bytes> {
+        let key = id.vpath().get_without_slash().replace('\\', "/");
+        if let Some(bytes) = self.files.get(&key) {
+            return Ok(bytes.clone());
+        }
+        // Any other path is refused: no host file is ever read.
         Err(FileError::AccessDenied)
     }
 
@@ -208,35 +229,37 @@ impl World for NoteWorld {
 
 /// Writes the note's top-level blocks, each leaving a blank line after it — Typst's own
 /// paragraph rhythm, the same one markdown keeps.
-fn write_blocks<'a>(blocks: impl Iterator<Item = &'a AstNode<'a>>, out: &mut String) {
+fn write_blocks<'a>(
+    blocks: impl Iterator<Item = &'a AstNode<'a>>,
+    assets: &HashMap<String, String>,
+    out: &mut String,
+) {
     for node in blocks {
-        write_block(node, out);
+        write_block(node, assets, out);
     }
 }
 
-/// One block's Typst counterpart. Constructs the options never parse (footnotes,
-/// description lists, math) never arrive here; anything unparsed that still does renders
-/// as nothing rather than as markup the note never wrote.
-fn write_block<'a>(node: &'a AstNode<'a>, out: &mut String) {
+/// One block's Typst counterpart.
+fn write_block<'a>(node: &'a AstNode<'a>, assets: &HashMap<String, String>, out: &mut String) {
     let value = node.data.borrow().value.clone();
     match value {
         NodeValue::Heading(heading) => {
             out.push_str(&"=".repeat(heading.level as usize));
             out.push(' ');
-            write_inlines(node.children(), out);
+            write_inlines(node.children(), assets, out);
             out.push_str("\n\n");
         }
         NodeValue::Paragraph => {
-            write_inlines(node.children(), out);
+            write_inlines(node.children(), assets, out);
             out.push_str("\n\n");
         }
         NodeValue::List(list) => {
-            write_list(node, &list, 0, out);
+            write_list(node, &list, 0, assets, out);
             out.push('\n');
         }
         NodeValue::BlockQuote => {
             out.push_str("#quote[\n");
-            write_blocks(node.children(), out);
+            write_blocks(node.children(), assets, out);
             out.push_str("]\n\n");
         }
         NodeValue::CodeBlock(code) => {
@@ -246,7 +269,13 @@ fn write_block<'a>(node: &'a AstNode<'a>, out: &mut String) {
             out.push_str("#line(length: 100%)\n\n");
         }
         NodeValue::Table(table) => {
-            write_table(node, &table, out);
+            write_table(node, &table, assets, out);
+        }
+        NodeValue::FootnoteDefinition(def) => {
+            out.push_str("*[");
+            escape_text(&def.name, out);
+            out.push_str("]*: ");
+            write_blocks(node.children(), assets, out);
         }
         NodeValue::HtmlBlock(html) => {
             // Raw HTML has no Typst counterpart; its literal text rides along as prose,
@@ -259,10 +288,14 @@ fn write_block<'a>(node: &'a AstNode<'a>, out: &mut String) {
 }
 
 /// One list as Typst list or enum items, `indent` columns in, nested lists indented under
-/// the item that holds them. A task list's items each lead with their checkbox — a drawn
-/// square, hollow for open, filled for done, so no glyph is asked of a font that may not
-/// have one. An ordered list starting past one wraps itself in the enum start it was given.
-fn write_list<'a>(list: &'a AstNode<'a>, meta: &NodeList, indent: usize, out: &mut String) {
+/// the item that holds them.
+fn write_list<'a>(
+    list: &'a AstNode<'a>,
+    meta: &NodeList,
+    indent: usize,
+    assets: &HashMap<String, String>,
+    out: &mut String,
+) {
     let marker = |out: &mut String| {
         out.push_str(&" ".repeat(indent));
         out.push_str(if meta.list_type == ListType::Ordered { "+ " } else { "- " });
@@ -275,10 +308,6 @@ fn write_list<'a>(list: &'a AstNode<'a>, meta: &NodeList, indent: usize, out: &m
         out.push_str(")\n");
     }
     for item in list.children() {
-        // comrak writes the task into the item itself: the item's value is a `TaskItem`
-        // the moment it opened with brackets, its `symbol` the character it found there
-        // (`None` for the empty one) (comrak, `process_tasklist`) — so the task itself, not
-        // the symbol, is what says the checkbox belongs.
         let task = match item.data.borrow().value.clone() {
             NodeValue::TaskItem(task) => Some(task.symbol),
             _ => None,
@@ -288,8 +317,6 @@ fn write_list<'a>(list: &'a AstNode<'a>, meta: &NodeList, indent: usize, out: &m
             write_checkbox(symbol.is_some(), out);
             out.push(' ');
         }
-        // An item holds blocks: the paragraph it opens on the marker's own line, the rest
-        // (nested lists, later paragraphs) indented under it.
         let mut first = true;
         for child in item.children() {
             let child_value = child.data.borrow().value.clone();
@@ -298,17 +325,15 @@ fn write_list<'a>(list: &'a AstNode<'a>, meta: &NodeList, indent: usize, out: &m
                     if !first {
                         out.push_str(&" ".repeat(indent + 2));
                     }
-                    write_inlines(child.children(), out);
+                    write_inlines(child.children(), assets, out);
                     out.push('\n');
                 }
                 NodeValue::List(nested) => {
-                    write_list(child, &nested, indent + 2, out);
+                    write_list(child, &nested, indent + 2, assets, out);
                 }
                 _ => {
                     let mut piece = String::new();
-                    write_block(child, &mut piece);
-                    // A nested block under the marker keeps its own blank line, indented
-                    // into the item so the list keeps holding it.
+                    write_block(child, assets, &mut piece);
                     for line in piece.lines() {
                         out.push_str(&" ".repeat(indent + 2));
                         out.push_str(line);
@@ -376,9 +401,14 @@ fn backtick_run(text: &str) -> usize {
 /// One GFM table as a Typst table: the header row carries the table's own weight, each
 /// column takes the alignment the note's delimiters asked for, and every cell is the
 /// cell's inline content — the note's text, never its pipes.
-fn write_table<'a>(table: &'a AstNode<'a>, meta: &NodeTable, out: &mut String) {
+fn write_table<'a>(
+    table: &'a AstNode<'a>,
+    meta: &NodeTable,
+    assets: &HashMap<String, String>,
+    out: &mut String,
+) {
     out.push_str("#table(\n  columns: ");
-    out.push_str(&meta.num_columns.to_string());
+    out.push_str(&meta.num_columns.max(1).to_string());
     out.push(',');
     let aligned: Vec<&str> = meta
         .alignments
@@ -401,7 +431,7 @@ fn write_table<'a>(table: &'a AstNode<'a>, meta: &NodeTable, out: &mut String) {
         let mut cells = row.children().peekable();
         while let Some(cell) = cells.next() {
             out.push('[');
-            write_inlines(cell.children(), out);
+            write_inlines(cell.children(), assets, out);
             out.push(']');
             if cells.peek().is_some() {
                 out.push_str(", ");
@@ -412,9 +442,13 @@ fn write_table<'a>(table: &'a AstNode<'a>, meta: &NodeTable, out: &mut String) {
     out.push_str("\n)\n\n");
 }
 
-/// The note's inline content: text, emphasis, strength, struck spans, code spans, links and
-/// breaks, each in Typst's own spelling.
-fn write_inlines<'a>(inlines: impl Iterator<Item = &'a AstNode<'a>>, out: &mut String) {
+/// The note's inline content: text, emphasis, strength, struck spans, code spans, links,
+/// footnotes, images and breaks, each in Typst's own spelling.
+fn write_inlines<'a>(
+    inlines: impl Iterator<Item = &'a AstNode<'a>>,
+    assets: &HashMap<String, String>,
+    out: &mut String,
+) {
     for node in inlines {
         let value = node.data.borrow().value.clone();
         match value {
@@ -423,53 +457,56 @@ fn write_inlines<'a>(inlines: impl Iterator<Item = &'a AstNode<'a>>, out: &mut S
             NodeValue::LineBreak => out.push_str("#linebreak()"),
             NodeValue::Code(code) => {
                 let literal = code.literal.as_str();
-                let fence = "`".repeat(backtick_run(literal).max(1) + 1);
-                out.push_str(&fence);
-                // A literal that opens or closes with the fence's own character — or with
-                // a space — takes a padding space to keep the raw span honest.
-                let pad = literal.starts_with('`')
-                    || literal.starts_with(' ')
-                    || literal.ends_with('`')
-                    || literal.ends_with(' ');
-                if pad {
-                    out.push(' ');
+                if backtick_run(literal) == 0 {
+                    // Typst only treats a single backtick pair as inline raw delimiters;
+                    // ` `` ` in Typst is always an empty raw element, never a 2-tick fence.
+                    out.push('`');
+                    out.push_str(literal);
+                    out.push('`');
+                } else {
+                    out.push_str("#raw(");
+                    typst_string(literal, out);
+                    out.push_str(", block: false)");
                 }
-                out.push_str(literal);
-                if pad {
-                    out.push(' ');
-                }
-                out.push_str(&fence);
             }
             NodeValue::Emph(_) => {
                 out.push('_');
-                write_inlines(node.children(), out);
+                write_inlines(node.children(), assets, out);
                 out.push('_');
             }
             NodeValue::Strong(_) => {
                 out.push('*');
-                write_inlines(node.children(), out);
+                write_inlines(node.children(), assets, out);
                 out.push('*');
             }
             NodeValue::Strikethrough(_) => {
                 out.push_str("#strike[");
-                write_inlines(node.children(), out);
+                write_inlines(node.children(), assets, out);
                 out.push(']');
             }
             NodeValue::Link(link) => {
                 out.push_str("#link(");
                 typst_string(&link.url, out);
                 out.push_str(")[");
-                write_inlines(node.children(), out);
+                write_inlines(node.children(), assets, out);
                 out.push(']');
             }
-            NodeValue::Image(_) => {
-                // An image's file is not the export's to read (the note's PDF keeps
-                // ADR-0003's self-contained promise); its alt text rides along, so the
-                // note's words still arrive.
-                write_inlines(node.children(), out);
+            NodeValue::FootnoteReference(ref_node) => {
+                out.push_str("#super[[");
+                escape_text(&ref_node.name, out);
+                out.push_str("]]");
+            }
+            NodeValue::Image(img) => {
+                if let Some(vpath) = assets.get(&img.url) {
+                    out.push_str("#image(");
+                    typst_string(vpath, out);
+                    out.push_str(", width: 100%)");
+                } else {
+                    write_inlines(node.children(), assets, out);
+                }
             }
             NodeValue::HtmlInline(html) => escape_text(&html, out),
-            _ => write_inlines(node.children(), out),
+            _ => write_inlines(node.children(), assets, out),
         }
     }
 }
@@ -492,10 +529,13 @@ fn escape_text(text: &str, out: &mut String) {
 fn typst_string(text: &str, out: &mut String) {
     out.push('"');
     for ch in text.chars() {
-        if ch == '\\' || ch == '"' {
-            out.push('\\');
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
         }
-        out.push(ch);
     }
     out.push('"');
 }
@@ -504,13 +544,11 @@ fn typst_string(text: &str, out: &mut String) {
 mod tests {
     use super::*;
 
-    /// One representative prose face, the one the compile tests typeset with — the serif the
-    /// app itself embeds (ticket 02's faces).
+    /// One representative prose face for compile tests.
     const SERIF: &[u8] = include_bytes!("../../tabula/assets/fonts/SourceSerif4-Regular.ttf");
 
-    /// Every construct the ticket names converts: headings, lists including task lists,
-    /// GFM tables, fenced code and links, over one representative note (ticket 13's
-    /// conversion box).
+    /// Every construct converts: headings, lists including task lists,
+    /// GFM tables, fenced code and links, over one representative note.
     #[test]
     fn every_construct_converts_to_typst() {
         let source = "\
@@ -585,8 +623,16 @@ fn main() {}
     fn fences_outlive_the_backticks_their_own_code_holds() {
         let typst = typst_source("````\n```\n````\n");
         assert!(typst.contains("````\n```\n````\n"), "the block's fence outlives the code's run");
-        let typst = typst_source("a ``code with `tick`` b\n");
-        assert!(typst.contains("a ``code with `tick`` b"), "the inline span outlives its own run");
+        let inline_src = "a ``code with `tick`` b\n";
+        let typst = typst_source(inline_src);
+        assert!(
+            typst.contains("a #raw(\"code with `tick\", block: false) b"),
+            "inline spans containing backticks emit #raw(..., block: false): {typst}"
+        );
+        assert!(
+            compile(inline_src, &[SERIF]).is_ok(),
+            "inline code containing backticks compiles cleanly"
+        );
     }
 
     /// An ordered list starting past one carries its start into the PDF, scoped to itself.

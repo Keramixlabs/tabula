@@ -1,3 +1,0 @@
-# 0003 — Self-contained exports (embedded Typst, no external tools)
-
-PDF export uses Typst embedded as a library (markdown → converted Typst source → `typst` → PDF), not a shell-out to pandoc or wkhtmltopdf. The constraint: after install, the app has no external runtime dependencies — an export must work on a machine with nothing else installed. Rejected: wrapping rendered PNG pages in a PDF (pixel-perfect but text becomes images — not selectable, not searchable); shelling out (violates the constraint). Accepted costs: a heavy dependency tree and a larger binary, and the exported PDF is typographically its own thing, close to but not identical to the in-app render. Upside banked: if math ever returns, Typst already renders it.

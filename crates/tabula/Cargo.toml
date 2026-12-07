@@ -1,21 +1,24 @@
 [package]
 name = "tabula"
-description = "A chromeless, Wayland-native note taker built on Rune"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "A chromeless, keyboard-first note taker built on GPUI"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "f54cbcfa84d995d339c243a579218f5062c940b5", features = ["tooling", "native-file-dialog"] }
-# The same Rune revision's component kit, pinned with it (capability report: "Pin Rune to a dev
-# revision"): its `Markdown` renders every block but the one holding the cursor (ADR-0002).
-# `native-file-dialog` is the export chord's half (ticket 12): the XDG portal's FileChooser on
-# Wayland, over zbus — no external tool, so the app keeps ADR-0003's self-contained promise.
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "f54cbcfa84d995d339c243a579218f5062c940b5", default-features = false, features = ["markdown"] }
+# The pinned GPUI family (`gpui-pre` snapshot).
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+# The platform aggregator: `application()`, the Wayland backend
+# (gpui-pre-linux 0.3.14: zwp_text_input_v3 IME, fractional scale) and the
+# font-kit text stack. wayland only — the X11 feature pulls x11rb/zed-xim,
+# which this host has no libraries for.
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["font-kit", "wayland"] }
+comrak = "1.0.0"
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "dump-load", "regex-fancy"] }
+two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
 tabula-core = { path = "../tabula-core" }
+unicode-segmentation = "1.10"
 
 [dev-dependencies]
-# The app-side proof that the exported PDF's text is selectable: the Runtime test reads the
-# exported file's text back out (ticket 13's headless box).
-pdf-extract = "0.12.1"
-tempfile = { workspace = true }
+gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
+tempfile.workspace = true

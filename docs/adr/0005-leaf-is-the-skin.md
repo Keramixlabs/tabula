@@ -1,3 +1,0 @@
-# 0005 — Leaf is the skin's source of truth
-
-v2 rebuilds the app's look to the **Leaf** direction the canvas approved, instead of re-baselining the design onto what shipped. The app shipped on Inter with 4–8px radii and accent-tinted surfaces; that substitution came from implementation convenience (rune-kit's bundled fonts, the kit's derived surfaces), not from a design argument, and it leaves the app reading as a generic note tool wearing gruvbox. Leaf's serif prose, zero-radius geometry and single-accent discipline are this project's only visual identity, so the code moves to the design. Drafts A (Wax) and B (Slate) stay dead, and the design canvas — not the built UI — is where the next visual question gets settled.

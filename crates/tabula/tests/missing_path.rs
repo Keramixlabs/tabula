@@ -1,7 +1,5 @@
-//! Ticket 06's clean error surface, proven through the real binary: a path argument that
-//! will not read — or too many of them — answers on stderr with a nonzero exit before any
-//! window exists, never a panic. (The windowed file-mode run itself is proven headlessly by
-//! the in-test `Runtime` suites in the binary; this is the command-line surface.)
+//! Clean CLI error surface: a path argument that will not read — or too many
+//! of them — answers on stderr with a nonzero exit before any window exists.
 
 use std::process::Command;
 

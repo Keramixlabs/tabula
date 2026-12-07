@@ -1,4 +1,4 @@
-//! The block model's own behavior (ADR-0002): a Note's source splits into top-level blocks,
+//! Block splitting behavior: a Note's source splits into top-level blocks,
 //! and merging them back reproduces the source byte for byte — the invariant inline render
 //! rests on, tested as a plain library (spec, "Testing Decisions").
 
@@ -199,4 +199,38 @@ fn the_notes_headings_list_in_note_order_with_their_block_indices() {
 
     assert_eq!(headings(&split_blocks("plain prose\n\nstill plain\n")), Vec::<(usize, tabula_core::Heading)>::new());
     assert_eq!(headings(&split_blocks("")), Vec::<(usize, tabula_core::Heading)>::new());
+}
+
+#[test]
+fn setext_headings_are_recognized_without_breaking_thematic_breaks() {
+    assert_eq!(
+        heading("Harbor lights\n====="),
+        Some(tabula_core::Heading { level: 1, text: "Harbor lights".to_owned() })
+    );
+    assert_eq!(
+        heading("The pier\n---"),
+        Some(tabula_core::Heading { level: 2, text: "The pier".to_owned() })
+    );
+    assert_eq!(heading("---"), None, "single thematic break is not a setext heading");
+    assert_eq!(heading("---\ntitle: wax\n---"), None, "frontmatter is not a setext heading");
+    assert_eq!(heading("- item\n---"), None, "list item followed by rule is not a setext heading");
+    assert_eq!(heading("> quote\n---"), None, "blockquote followed by rule is not a setext heading");
+    assert_eq!(heading("1. item\n---"), None, "ordered item followed by rule is not a setext heading");
+}
+
+#[test]
+fn fence_opener_and_closer_handle_indents_and_info_strings() {
+    assert_eq!(tabula_core::fence_opener("  ```rust "), Some((b'`', 3, "rust")));
+    assert_eq!(tabula_core::fence_opener("~~~sh"), Some((b'~', 3, "sh")));
+    assert_eq!(tabula_core::fence_opener("    ```rust"), None);
+    assert_eq!(tabula_core::fence_opener("```a`b"), None);
+    assert!(tabula_core::fence_closer("  ```  ", b'`', 3));
+    assert!(!tabula_core::fence_closer("  ``  ", b'`', 3));
+    assert!(!tabula_core::fence_closer("  ```rust  ", b'`', 3));
+}
+
+#[test]
+fn bom_prefixed_sources_round_trip_through_split_and_merge() {
+    round_trip("\u{feff}# harbor\n\nbody\n");
+    round_trip("\u{feff}---\ntitle: harbor\n---\n\nbody\n");
 }
