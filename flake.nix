@@ -55,11 +55,13 @@
             ];
 
             postInstall = ''
+              install -Dm644 crates/tabula/assets/icons/tabula.svg $out/share/icons/hicolor/scalable/apps/tabula.svg
               install -Dm644 /dev/stdin $out/share/applications/tabula.desktop <<EOF
               [Desktop Entry]
               Name=Tabula
               Comment=Chromeless, keyboard-first Wayland note taker
               Exec=$out/bin/tabula %f
+              Icon=tabula
               Terminal=false
               Type=Application
               Categories=Utility;TextEditor;

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="64" y1="6" x2="64" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#212134"/>
+      <stop offset="100%" stop-color="#151521"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded dark slate tile -->
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bg)" stroke="#383852" stroke-width="2"/>
+
+  <!-- Rendered heading bar -->
+  <rect x="24" y="28" width="54" height="9" rx="4.5" fill="#cdd6f4"/>
+
+  <!-- Active inline-editing block with left accent and caret -->
+  <rect x="22" y="48" width="84" height="32" rx="7" fill="#2a2b3f" stroke="#45475a" stroke-width="1.5"/>
+  <rect x="22" y="48" width="4.5" height="32" rx="2.25" fill="#cba6f7"/>
+  <rect x="34" y="57" width="44" height="5" rx="2.5" fill="#a6adc8"/>
+  <rect x="34" y="67" width="29" height="5" rx="2.5" fill="#7f849c"/>
+  <rect x="66" y="64" width="2.5" height="11" rx="1" fill="#cba6f7"/>
+
+  <!-- Rendered checklist / prose bars below -->
+  <rect x="24" y="92" width="7" height="7" rx="2" fill="#cba6f7"/>
+  <rect x="36" y="93" width="52" height="5" rx="2.5" fill="#6c7086"/>
+  <rect x="24" y="105" width="42" height="5" rx="2.5" fill="#585b70"/>
+</svg>

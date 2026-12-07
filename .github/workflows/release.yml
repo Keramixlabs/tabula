@@ -108,17 +108,19 @@ jobs:
           mkdir -p dist/pkg
           cp target/release/tabula dist/pkg/tabula
           cp README.md dist/pkg/README.md
+          cp crates/tabula/assets/icons/tabula.svg dist/pkg/tabula.svg
           cat > dist/pkg/tabula.desktop <<'EOF'
           [Desktop Entry]
           Name=Tabula
           Comment=Chromeless, keyboard-first Wayland note taker
           Exec=tabula %f
+          Icon=tabula
           Terminal=false
           Type=Application
           Categories=Utility;TextEditor;
           StartupWMClass=tabula
           EOF
-          tar -C dist/pkg -czf "dist/tabula-${TAG}-x86_64-unknown-linux-gnu.tar.gz" tabula tabula.desktop README.md
+          tar -C dist/pkg -czf "dist/tabula-${TAG}-x86_64-unknown-linux-gnu.tar.gz" tabula tabula.desktop tabula.svg README.md
 
           (
             cd dist
