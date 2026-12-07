@@ -5,8 +5,10 @@
 
   outputs = { self, nixpkgs }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" ];
+      systems = [ "x86_64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
+      cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+      version = cargoToml.workspace.package.version;
     in {
       packages = forAllSystems (system:
         let
@@ -18,35 +20,86 @@
             pkgs.libglvnd
             pkgs.vulkan-loader
           ];
-        in {
-          default = pkgs.rustPlatform.buildRustPackage {
+          tabula = pkgs.rustPlatform.buildRustPackage {
             pname = "tabula";
-            version = "0.1.0";
-            src = ./.;
+            inherit version;
+
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./crates
+              ];
+            };
+
             cargoLock.lockFile = ./Cargo.lock;
             cargoBuildFlags = [ "-p" "tabula" ];
-            doCheck = false;
+
+            doCheck = true;
+            FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = []; };
             RUST_FONTCONFIG_DLOPEN = "1";
 
-            nativeBuildInputs = [ pkgs.makeWrapper ];
-            buildInputs = with pkgs; [ libxkbcommon wayland fontconfig ];
+            nativeBuildInputs = [
+              pkgs.addDriverRunpath
+              pkgs.patchelf
+              pkgs.pkg-config
+            ];
+            buildInputs = with pkgs; [
+              libxkbcommon
+              wayland
+              fontconfig
+              oniguruma
+              freetype
+              sqlite
+            ];
 
             postInstall = ''
-              wrapProgram $out/bin/tabula \
-                --prefix LD_LIBRARY_PATH : "${runtimeLibs}:/run/opengl-driver/lib"
-              install -Dm644 /dev/stdin $out/share/applications/tabula.desktop <<'EOF'
-[Desktop Entry]
-Name=Tabula
-Comment=Chromeless, keyboard-first Wayland note taker
-Exec=tabula %f
-Terminal=false
-Type=Application
-Categories=Utility;TextEditor;
-StartupWMClass=tabula
-EOF
+              install -Dm644 /dev/stdin $out/share/applications/tabula.desktop <<EOF
+              [Desktop Entry]
+              Name=Tabula
+              Comment=Chromeless, keyboard-first Wayland note taker
+              Exec=$out/bin/tabula %f
+              Terminal=false
+              Type=Application
+              Categories=Utility;TextEditor;
+              StartupWMClass=tabula
+              EOF
             '';
+
+            postFixup = ''
+              patchelf --add-rpath "${runtimeLibs}" $out/bin/tabula
+              addDriverRunpath $out/bin/tabula
+            '';
+
+            meta = {
+              description = "Chromeless, keyboard-first Wayland note taker built on GPUI";
+              license = pkgs.lib.licenses.mit;
+              mainProgram = "tabula";
+              platforms = [ "x86_64-linux" ];
+            };
+          };
+        in {
+          inherit tabula;
+          default = tabula;
+        });
+
+      apps = forAllSystems (system:
+        let pkgs = nixpkgs.legacyPackages.${system}; in {
+          default = {
+            type = "app";
+            program = pkgs.lib.getExe self.packages.${system}.tabula;
+            meta.description = "Chromeless, keyboard-first Wayland note taker built on GPUI";
           };
         });
+
+      checks = forAllSystems (system: {
+        default = self.packages.${system}.tabula;
+      });
+
+      overlays.default = final: _prev: {
+        tabula = self.packages.${final.stdenv.hostPlatform.system}.tabula;
+      };
 
       devShells = forAllSystems (system:
         let pkgs = nixpkgs.legacyPackages.${system}; in {

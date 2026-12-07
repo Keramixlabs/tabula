@@ -4,6 +4,7 @@ description = "tabula's note model and SQLite store: pure Rust, no UI dependency
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 comrak = "1.0.0"

@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-pr:
+    name: Release PR
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-plz-pr
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run release-plz release-pr
+        uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-plz-release
+      cancel-in-progress: false
+    outputs:
+      releases_created: ${{ steps.release-plz.outputs.releases_created }}
+      releases: ${{ steps.release-plz.outputs.releases }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run release-plz release
+        id: release-plz
+        uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-binary:
+    name: Build & Upload Binary (x86_64-linux)
+    needs: release
+    if: ${{ needs.release.outputs.releases_created == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Extract release tag
+        id: tag
+        env:
+          RELEASES: ${{ needs.release.outputs.releases }}
+        run: |
+          tag="$(jq -r '.[0].tag // empty' <<< "$RELEASES")"
+          if [ -z "$tag" ]; then
+            echo "No release tag found in release-plz output: $RELEASES" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        env:
+          RUST_FONTCONFIG_DLOPEN: "1"
+        run: cargo build --release --locked -p tabula
+
+      - name: Package release assets
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          mkdir -p dist
+          strip target/release/tabula
+          cp target/release/tabula "dist/tabula-${TAG}-x86_64-unknown-linux-gnu"
+
+          mkdir -p dist/pkg
+          cp target/release/tabula dist/pkg/tabula
+          cp README.md dist/pkg/README.md
+          cat > dist/pkg/tabula.desktop <<'EOF'
+          [Desktop Entry]
+          Name=Tabula
+          Comment=Chromeless, keyboard-first Wayland note taker
+          Exec=tabula %f
+          Terminal=false
+          Type=Application
+          Categories=Utility;TextEditor;
+          StartupWMClass=tabula
+          EOF
+          tar -C dist/pkg -czf "dist/tabula-${TAG}-x86_64-unknown-linux-gnu.tar.gz" tabula tabula.desktop README.md
+
+          (
+            cd dist
+            sha256sum "tabula-${TAG}-x86_64-unknown-linux-gnu" "tabula-${TAG}-x86_64-unknown-linux-gnu.tar.gz" > SHA256SUMS.txt
+          )
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          files: |
+            dist/tabula-${{ steps.tag.outputs.tag }}-x86_64-unknown-linux-gnu
+            dist/tabula-${{ steps.tag.outputs.tag }}-x86_64-unknown-linux-gnu.tar.gz
+            dist/SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

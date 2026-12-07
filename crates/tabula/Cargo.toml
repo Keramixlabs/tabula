@@ -3,6 +3,7 @@ name = "tabula"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "A chromeless, keyboard-first note taker built on GPUI"
 
 [dependencies]

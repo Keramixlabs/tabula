@@ -1,0 +1,17 @@
+[workspace]
+git_only = true
+semver_check = false
+pr_draft = false
+pr_labels = ["release"]
+
+[[package]]
+name = "tabula"
+git_tag_name = "v{{ version }}"
+git_release_enable = true
+git_tag_enable = true
+changelog_path = "CHANGELOG.md"
+changelog_include = ["tabula-core"]
+
+[[package]]
+name = "tabula-core"
+release = false
