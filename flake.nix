@@ -109,16 +109,15 @@
               libxkbcommon
               wayland
               fontconfig
-              wtype
-              wlrctl
-              grim
+              pkg-config
+              oniguruma
+              freetype
+              sqlite
               wl-clipboard
-              ydotool
             ];
             # GPUI's Wayland backend and blade/Vulkan loader need runtime libraries;
             # NixOS+NVIDIA drivers live in /run/opengl-driver.
             shellHook = ''
-              export PATH="$PWD/.scratch/tools/bin:$PWD/.scratch/tools/node_modules/.bin:$PATH"
               export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.libxkbcommon pkgs.wayland pkgs.fontconfig pkgs.libglvnd pkgs.vulkan-loader ]}:/run/opengl-driver/lib:$LD_LIBRARY_PATH"
               export XDG_DATA_DIRS="/run/opengl-driver/share:$XDG_DATA_DIRS"
               # gpui's fontconfig backend (zed-font-kit → yeslogic-fontconfig-sys)

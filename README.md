@@ -91,3 +91,9 @@ See [docs/features.md](docs/features.md) for the complete list of shortcuts and 
 - [Architecture](docs/architecture.md)
 - [Features & Shortcuts](docs/features.md)
 - [Domain Glossary](GLOSSARY.md)
+- [Security & Threat Model](SECURITY.md)
+
+## License
+
+Code is licensed under the [MIT License](LICENSE).
+Bundled `Source Serif 4` and `JetBrains Mono` typefaces in [crates/tabula/assets/fonts/](crates/tabula/assets/fonts/) are licensed under the SIL Open Font License 1.1.

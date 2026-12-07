@@ -1,0 +1,19 @@
+# Security
+
+## Threat model
+
+Tabula's sealed store (`$XDG_DATA_HOME/tabula/notes.db`) is designed to protect notes and embedded images **at rest** on disk:
+
+- **Key derivation**: passphrases are stretched with Argon2id; header parameters are validated and bounded on open to reject malformed or resource-exhaustion headers.
+- **Encryption**: the SQLite database file is authenticated and encrypted as a whole with XChaCha20-Poly1305, and re-sealed atomically via temp-file write + `fsync` + rename on save, backup, and passphrase re-keying.
+- **Concurrency**: an advisory `flock` lock (`notes.db.lock`) prevents two instances from opening or overwriting the same store concurrently.
+
+**Out of scope / limitations**:
+
+- While unlocked, decrypted note content resides in process memory (and may be written to swap if the host OS swaps). Use `Ctrl+L` (or Palette `› lock`) when stepping away.
+- **File mode** (`tabula <path>`) edits plain Markdown files and writes sidecar assets to `<note_dir>/assets/` unencrypted.
+- This project has not undergone an independent third-party cryptographic audit.
+
+## Reporting a vulnerability
+
+If you find a security issue, please report it privately using GitHub's **Security Advisories** ("Report a vulnerability") on `RazorSiM/tabula` rather than opening a public issue.
